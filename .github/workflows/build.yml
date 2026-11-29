@@ -11,9 +11,6 @@ on:
         options:
           - release
           - diag
-  push:
-    branches:
-      - main
 
 permissions:
   contents: read
