@@ -192,7 +192,9 @@ fork's constant.
 |---|---|
 | `VICTORY_AMBIENT=<share>` | the estimate, 1 all of it (unset: the title's own) |
 | `VICTORY_AMBIENT=constant:<level>` | the same light everywhere |
-| `VICTORY_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.6) |
+| `VICTORY_AMBIENT_CAMERA` | on: read each view's near plane and vertical field of view from its view constants; `0` or `off`: fixed 0.1 m and 0.45 as before |
+| `VICTORY_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.3 with real camera; 1,0.6 with `VICTORY_AMBIENT_CAMERA=0`) |
+| `VICTORY_AMBIENT_ALPHA=<multiple>` | bounds the alpha light froxels (`CS_SpatialFilterAlpha`, glass, smoke, particles, haze) indoors to a multiple of the light around, leaving outdoors, windows and zeros alone (default/on: 2; `0` or `off`: off) |
 | `VICTORY_AMBIENT_AIR=<multiple>` | what the air scatters is bounded by a multiple of the light around (off: the brown veil in the day room stays with it, light-14) |
 
 It is off while the builder runs.
@@ -265,9 +267,18 @@ shade corners (`VICTORY_AMBIENT_SHADE`, F8 turns them off).
 | variable | does |
 |---|---|
 | `VICTORY_REFLECT_STANDIN=<share>` | on, the estimate times `<share>` (unset, 0: the title's reflections) |
+| `VICTORY_REFLECT_GLASS=<share>` | bounds indoor glass reflections (`CS_TemporalResolve1_Alpha`, default/on: 1, `0` or `off`: off; shares limit, floor and sky-lit test) |
+| `VICTORY_REFLECT_WATER=<share>` | bounds covered water reflections (`CS_TemporalResolve*Water*`, default/on: 1, `0` or `off`: off; shares limit, floor and sky-lit test) |
+| `VICTORY_REFLECT_RAYMISS=<share>` | bounds missed reflection rays right after `CS_RayMiss` (1280x720, before denoising) using each ray's own packed direction (default/on: 1, `0` or `off`: off) |
+| `VICTORY_AMBIENT_LIGHTS=<share>` | gathers nearby off-screen local lights from `CS_ShadowTileBalanceRTCost` into the ambient estimate so behind-camera lamps/signs still contribute (default/on: 1, `0` or `off`: off) |
+| `VICTORY_AMBIENT_SECONDARY=<share>` | fills black probe misses and bounds indoor sky spikes in secondary views (`CS_ApplyProbeIrradiance`: pause menu, wardrobe, mirrors; default/on: 1, `0` or `off`: off) |
+| `VICTORY_LASER_DEPTH` | on: marches weapon laser sights (`CS_LaserLightShadowRaytracing`) against cached 640x360 scene depth so lasers stop at walls (`0` or `off`: off) |
+| `VICTORY_PARTICLE_DEPTH` | on: bounces ray-traced GPU particles (`CS_CollisionRaytraced`) off cached 640x360 scene depth (`0` or `off`: off) |
 | `VICTORY_REFLECT_STANDIN_MOST=<multiple>` | the most a pixel reflects, times the estimate for its direction (2) |
 | `VICTORY_REFLECT_STANDIN_LEAST=<multiple>` | darker than that times the estimate is raised to it (0: never) |
 | `VICTORY_REFLECT_SKYLIT` | on: a view counts as out of doors only where the title's own light is a fair part of its sky probe's; `0` or `off`: by sky in the view or the title's light against the screen's alone, as before |
+| `VICTORY_AMBIENT_LOCAL_GATE` | on: reflections and alpha froxels evaluate the outdoors/sky-lit gate per place from depth-aware smoothed local diffuse light (tunnel mouths, open garages, under bridges); `0` or `off`: whole-view median as before |
+| `VICTORY_GLASS_SSR` | off by default (`1` or `on`: patches the title's reflection pre-pass mask `0x05 -> 0x07` at `+0x3592854` so glass can use `CS_RayPrePass_Alpha_SSR`; experimental) |
 
 The frame replayer puts it into a capture recorded with `VICTORY_AMBIENT`:
 `victory replay <capture> --reflect <share>[,<most>[,<least>[,<outdoors>[,<skylit>]]]]`,

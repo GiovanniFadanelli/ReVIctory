@@ -1329,7 +1329,16 @@ fn lighting_tab(ui: &mut egui::Ui, state: &mut MenuState, ambient_on: bool, body
                 ui.add_space(6.0);
             }
             section_heading(ui, "INDIRECT LIGHT");
-            for name in ["VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SETTLE ms", "VICTORY_AMBIENT_SETTLE jump"] {
+            for name in [
+                "VICTORY_AMBIENT",
+                "VICTORY_AMBIENT_CAMERA",
+                "VICTORY_AMBIENT_LIGHTS",
+                "VICTORY_AMBIENT_SECONDARY",
+                "VICTORY_AMBIENT_ALPHA",
+                "VICTORY_AMBIENT_AIR",
+                "VICTORY_AMBIENT_SETTLE ms",
+                "VICTORY_AMBIENT_SETTLE jump",
+            ] {
                 entry_row_by_name(ui, state, name, &mut inspector);
             }
             section_heading(ui, "CREASE SHADING");
@@ -1339,10 +1348,18 @@ fn lighting_tab(ui: &mut egui::Ui, state: &mut MenuState, ambient_on: bool, body
             section_heading(ui, "INDOOR REFLECTIONS");
             for name in [
                 "VICTORY_REFLECT_STANDIN",
+                "VICTORY_REFLECT_GLASS",
+                "VICTORY_REFLECT_WATER",
+                "VICTORY_REFLECT_RAYMISS",
                 "VICTORY_REFLECT_STANDIN_MOST",
                 "VICTORY_REFLECT_STANDIN_LEAST",
                 "VICTORY_REFLECT_SKYLIT",
+                "VICTORY_AMBIENT_LOCAL_GATE",
             ] {
+                entry_row_by_name(ui, state, name, &mut inspector);
+            }
+            section_heading(ui, "DEPTH STAND-INS");
+            for name in ["VICTORY_LASER_DEPTH", "VICTORY_PARTICLE_DEPTH"] {
                 entry_row_by_name(ui, state, name, &mut inspector);
             }
             inspector

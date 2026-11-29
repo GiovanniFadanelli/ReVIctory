@@ -2520,14 +2520,32 @@ impl Player {
                 report.notes.push("--reflect: the capture has no stand-in for the indirect light (record with VICTORY_AMBIENT=<share>)".into());
                 return None;
             };
-            let resolves: HashSet<u32> = self
+            let resolves: HashMap<u32, (u8, u32)> = self
                 .frame
                 .pipelines
                 .iter()
-                .filter(|p| self.program_names(p).iter().any(|n| n.contains("CS_TemporalResolve2_Opaque")))
-                .map(|p| p.id)
+                .filter_map(|p| {
+                    let kind = self.program_names(p).iter().find_map(|n| match crate::ambient::role(n.as_bytes()) {
+                        Some(crate::ambient::Role::Reflect(kind))
+                            if kind.target == crate::ambient::ReflectTarget::Opaque =>
+                        {
+                            Some(kind)
+                        }
+                        _ => None,
+                    })?;
+                    Some((p.id, kind.slots[0]))
+                })
                 .collect();
-            let words = crate::ambient::reflect_words_gated(level, most, least, ambient.size, outdoors, skylit > 0.0);
+            let words = crate::ambient::reflect_words_gated(
+                level,
+                most,
+                least,
+                ambient.size,
+                ambient.camera,
+                outdoors,
+                skylit > 0.0,
+                true,
+            );
             Some((ambient, resolves, words))
         });
         let mut reflected = 0;
@@ -2625,7 +2643,7 @@ impl Player {
                     replaced += n;
                 }
                 if let Some((ambient, resolves, words)) = &reflect {
-                    let at = (crate::ambient::REFLECT_DEPTH, crate::ambient::REFLECTED[0], crate::ambient::SKY_PROBE);
+                    let at = (crate::ambient::REFLECT_DEPTH, crate::ambient::SKY_PROBE);
                     (cmds, n) = edit::reflect(cmds, resolves, ambient, words, at);
                     reflected += n;
                 }

@@ -28,6 +28,7 @@ mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod frame_rate;
+pub mod glass_ssr;
 #[cfg(windows)]
 mod minidump;
 pub mod prepare;
