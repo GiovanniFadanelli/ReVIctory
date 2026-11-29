@@ -174,11 +174,11 @@ pub(crate) fn wait_room(until: std::time::Instant) -> bool {
 }
 
 /// How long the submissions of a frame wait in all for uploads on their way,
-/// in microseconds (`VICTORY_TEXTURES_LAND_US`, 1,000; 0: not at all, as
+/// in microseconds (`VICTORY_TEXTURES_LAND_US`, 2,000; 0: not at all, as
 /// before): [`land`].
 pub(crate) fn land_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
-    *US.get_or_init(|| std::env::var("VICTORY_TEXTURES_LAND_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1_000))
+    *US.get_or_init(|| std::env::var("VICTORY_TEXTURES_LAND_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2_000))
 }
 
 /// Since the start: submissions that waited ([`land`]), the microseconds, and

@@ -241,10 +241,10 @@ pub(super) enum Waits {
 /// the second's zeros.
 pub(super) fn others() -> u32 {
     static ON: OnceLock<u32> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_PLACED_OTHERS").ok().as_deref() {
-        None | Some("0") => 0,
+    *ON.get_or_init(|| match std::env::var("VICTORY_PLACED_OTHERS").ok().map(|s| s.trim().to_owned()).as_deref() {
+        Some("0" | "off") => 0,
         Some("2") => 2,
-        Some(_) => 1,
+        None | Some("") | Some(_) => 1,
     })
 }
 

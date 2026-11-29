@@ -99,6 +99,9 @@ struct Adopted {
     writers: &'static [AtomicUsize],
     /// The frame each 64 KiB block last faulted in (0: never).
     stamps: &'static [AtomicU64],
+    /// Lock-free bitset of 64 KiB blocks faulted by unhooked stores, queued for
+    /// immediate scanning on the next `to_check` call.
+    urgent: &'static [AtomicU64],
 }
 
 static ADOPTED: std::sync::RwLock<Option<Adopted>> = std::sync::RwLock::new(None);
@@ -121,14 +124,16 @@ fn adopt_now(start: u64, count: u32) -> bool {
     // goes; a few MB at most.)
     let slots = leak(count);
     let chunks = leak(count.div_ceil(CHUNK));
-    let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
-    let stamps: &'static [AtomicU64] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicU64::new(0)).collect());
+    let blocks = (count * 32).div_ceil(1 << 16);
+    let writers: &'static [AtomicUsize] = Box::leak((0..blocks).map(|_| AtomicUsize::new(0)).collect());
+    let stamps: &'static [AtomicU64] = Box::leak((0..blocks).map(|_| AtomicU64::new(0)).collect());
+    let urgent: &'static [AtomicU64] = Box::leak((0..blocks.div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
-    *adopted = Some(Adopted { start, count, slots, chunks, writers, stamps });
+    *adopted = Some(Adopted { start, count, slots, chunks, writers, stamps, urgent });
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -213,7 +218,8 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
 }
 
 /// A write fault of the title's at `at` (from its instruction at `rip`),
-/// if in the marked heap: who wrote its block last, for [`missed`].
+/// if in the marked heap: who wrote its block last, for [`missed`], and queues
+/// blocks faulted by unhooked title instructions for immediate scanning.
 pub(crate) fn faulted(at: usize, rip: usize) {
     if MARKS.len.load(Relaxed) == 0 {
         return;
@@ -221,27 +227,63 @@ pub(crate) fn faulted(at: usize, rip: usize) {
     let Ok(adopted) = ADOPTED.try_read() else { return };
     if let Some(a) = adopted.as_ref() {
         let off = (at as u64).wrapping_sub(a.start);
-        if let Some(w) = a.writers.get((off >> 16) as usize) {
+        let block = (off >> 16) as usize;
+        if let Some(w) = a.writers.get(block) {
             w.store(rip, Relaxed);
         }
-        if let Some(s) = a.stamps.get((off >> 16) as usize) {
+        if let Some(s) = a.stamps.get(block) {
             s.store(crate::frame::current().max(1), Relaxed);
+        }
+        let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
+        // Hooked stores jump to stubs outside `base..base + size`; any fault
+        // inside the title's image is an unhooked descriptor write.
+        if (size == 0 || (rip >= base && rip < base + size))
+            && let Some(word) = a.urgent.get(block >> 6)
+        {
+            word.fetch_or(1u64 << (block & 63), Release);
         }
     }
 }
 
+/// Drains 64 KiB blocks marked urgent by [`faulted`], returning their page
+/// addresses.
+fn drain_urgent() -> Vec<usize> {
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = adopted.as_ref() else {
+        return Vec::new();
+    };
+    let end = a.start as usize + a.count * 32;
+    let mut out = Vec::new();
+    for (wi, word) in a.urgent.iter().enumerate() {
+        if word.load(Relaxed) == 0 {
+            continue;
+        }
+        let mut bits = word.swap(0, AcqRel);
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let block = wi * 64 + bit;
+            let page = (a.start as usize + (block << 16)) & !(crate::watch::PAGE - 1);
+            if page < end {
+                out.push(page);
+            }
+        }
+    }
+    out
+}
+
 /// Frames between askings of the write watch for the fallback
-/// (`VICTORY_PORT_DESCRIPTORS_EVERY=<frames>`, 8 if not given).
+/// (`VICTORY_PORT_DESCRIPTORS_EVERY=<frames>`, 2 if not given).
 fn check_every() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8u64).max(1))
+    *N.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2u64).max(1))
 }
 
 /// Pages the fallback looks at a frame (`VICTORY_PORT_DESCRIPTORS_CHECK=<pages>`,
-/// 16 if not given; 0: none).
+/// 48 if not given; 0: none).
 fn check_budget() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16usize))
+    *N.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(48usize))
 }
 
 /// The fallback's pages: those the watch said were written, not looked at yet;
@@ -278,22 +320,30 @@ pub(crate) fn asked(ranges: &[(usize, usize)]) {
     }
 }
 
-/// The pages to look at whole this frame (once a frame; none after).
+/// The pages to look at whole: blocks faulted by unhooked title stores on
+/// every call, plus up to [`check_budget`] round-robin fallback pages once a
+/// frame.
 pub(crate) fn to_check(frame: u64) -> Vec<usize> {
+    let mut out = if check_budget() > 0 { drain_urgent() } else { Vec::new() };
     let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-    if f.looked == frame {
-        return Vec::new();
-    }
-    f.looked = frame;
-    let mut out = Vec::new();
-    while out.len() < check_budget() {
-        let from = f.next;
-        let Some(&page) = f.pages.range(from..).next().or_else(|| f.pages.iter().next()) else {
-            break;
-        };
+    for &page in &out {
         f.pages.remove(&page);
-        f.next = page + crate::watch::PAGE;
-        out.push(page);
+    }
+    if f.looked != frame {
+        f.looked = frame;
+        let mut round = 0usize;
+        while round < check_budget() {
+            let from = f.next;
+            let Some(&page) = f.pages.range(from..).next().or_else(|| f.pages.iter().next()) else {
+                break;
+            };
+            f.pages.remove(&page);
+            f.next = page + crate::watch::PAGE;
+            if !out.contains(&page) {
+                out.push(page);
+                round += 1;
+            }
+        }
     }
     CHECKED[0].fetch_add(out.len() as u64, Relaxed);
     out
@@ -765,6 +815,32 @@ mod tests {
         assert!(should_warn_missed(32));
         assert!(!should_warn_missed(33));
 
+        let_go(start);
+        WRITERS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn faulted_unhooked_title_store_queues_block_for_immediate_check() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let start = 0x4000_0000u64;
+        assert!(adopt_now(start, 8192));
+        hooked(0x7fff_0000_0000, 0x0800_0000, 6);
+        {
+            let mut f = FALLBACK.lock().unwrap();
+            f.pages.clear();
+            f.looked = 0;
+        }
+        // Fault outside title image (patched stub): not queued as urgent.
+        faulted(start as usize + 0x1_0080, 0x7fff_46ac_0000);
+        assert!(to_check(77).is_empty());
+
+        // Fault inside title image on the same frame: returned immediately even
+        // though `f.looked == 77`.
+        faulted(start as usize + 0x2_0040, 0x7fff_0018_849c);
+        assert_eq!(to_check(77), vec![start as usize + 0x2_0000]);
+        assert!(to_check(77).is_empty());
+
+        hooked(0, 0, 0);
         let_go(start);
         WRITERS.lock().unwrap().clear();
     }

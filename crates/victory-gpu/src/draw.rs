@@ -4175,12 +4175,18 @@ impl State {
             self.keep_pyramid(list);
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
-            && self.ambient(list, p, role, [x, y, z])
-        {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+            if matches!(role, crate::ambient::Role::Resolve { .. })
+                && crate::live::FRAMEGEN.get()
+                && !crate::ambient::on()
+                && let Some(t) = p.stages.first().map(|s| s.translated())
+            {
+                let _ = self.table_camera(t, crate::ambient::VIEW_RESOLVE, true);
+            }
+            if crate::ambient::on() && self.ambient(list, p, role, [x, y, z]) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -4245,7 +4251,7 @@ impl State {
                 {
                     let camera = crate::live::AMBIENT_CAMERA
                         .get()
-                        .then(|| self.table_camera(t, VIEW_RAYMISS))
+                        .then(|| self.table_camera(t, VIEW_RAYMISS, false))
                         .flatten();
                     return crate::ambient::after(list, role, &Views {
                         image: out_h,
@@ -4299,7 +4305,7 @@ impl State {
                 };
                 let camera = crate::live::AMBIENT_CAMERA
                     .get()
-                    .then(|| self.table_camera(t, VIEW_SECONDARY))
+                    .then(|| self.table_camera(t, VIEW_SECONDARY, false))
                     .flatten();
                 return crate::ambient::after(list, role, &Views {
                     image,
@@ -4411,10 +4417,12 @@ impl State {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
+        let feed_framegen = matches!(role, Role::Resolve { .. }) && crate::live::FRAMEGEN.get();
         let camera = role
             .view_slot()
-            .filter(|_| crate::live::AMBIENT_CAMERA.get())
-            .and_then(|at| self.table_camera(t, at));
+            .filter(|_| crate::live::AMBIENT_CAMERA.get() || feed_framegen)
+            .and_then(|at| self.table_camera(t, at, feed_framegen))
+            .filter(|_| crate::live::AMBIENT_CAMERA.get());
         if role.view_slot().is_some() && crate::live::AMBIENT_CAMERA.get() && camera.is_none() {
             once!(?role, "no camera constants for the stand-in: using fallback 0.1 m / 0.45");
         }
@@ -4444,9 +4452,15 @@ impl State {
         })
     }
 
-    /// Reads `[near, tan_y]` from the title's 288-byte view constants buffer
-    /// SRV at `(slot, offset)` of the bound compute table.
-    fn table_camera(&self, t: &crate::pipeline::Translated, (slot, offset): (u8, u32)) -> Option<[f32; 2]> {
+    /// Reads `[near, tan_y]` (and, when `feed_framegen` is set, the full 3D
+    /// camera frame for [`crate::framegen`]) from the title's 288-byte view
+    /// constants buffer SRV at `(slot, offset)` of the bound compute table.
+    fn table_camera(
+        &self,
+        t: &crate::pipeline::Translated,
+        (slot, offset): (u8, u32),
+        feed_framegen: bool,
+    ) -> Option<[f32; 2]> {
         t.used.iter().find(|u| {
             u.kind == ResourceType::Srv
                 && u.root == RootType::Table
@@ -4460,6 +4474,16 @@ impl State {
             View::Constant(address, size) => (*address, u64::from(*size)),
             other => crate::descriptor::host::buffer_range(other)?,
         };
+        if feed_framegen && len >= 224 {
+            let mut full = [0u8; 224];
+            if crate::host::read_into(address as *const u8, &mut full) {
+                if let Some(cf) = crate::ambient::camera_frame_from_view(&full) {
+                    crate::framegen::note_camera(cf.pos, cf.up, cf.right, cf.forward);
+                    return Some([cf.near, cf.tan_y]);
+                }
+                return crate::ambient::camera_from_view(&full[..60]);
+            }
+        }
         if len < 60 {
             return None;
         }

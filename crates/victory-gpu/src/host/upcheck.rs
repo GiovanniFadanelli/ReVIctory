@@ -1342,7 +1342,7 @@ mod tests {
             lists.extend([ahead, list]);
         }
         eprintln!("read through the other host copy: what the copy put {new}, what stood there before {old}");
-        let wait = std::env::var_os("VICTORY_PLACED_OTHERS").is_some_and(|v| v == "1");
+        let wait = super::place::others() > 0;
         assert_eq!((new, old), if wait { (4, 0) } else { (2, 2) });
     }
 
@@ -1403,7 +1403,7 @@ mod tests {
         }
         let n = super::early::counted();
         eprintln!("read through the other host copy: what the copy put {new}, what stood there before {old}; counted {:?}", n);
-        let wait = std::env::var_os("VICTORY_PLACED_OTHERS").is_some_and(|v| v != "0");
+        let wait = super::place::others() > 0;
         assert_eq!((new, old), if wait { (8, 0) } else { (4, 4) });
         // Every one that came out wrong is counted.
         if super::early::stage() > 0 {

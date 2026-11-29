@@ -245,6 +245,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
     } else if has(b"CS_TemporalResolveOpaque") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_PLAIN, depth: REFLECT_DEPTH }))
+    } else if has(b"CS_TemporalResolve2_Alpha") {
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED, depth: REFLECT_DEPTH }))
     } else if has(b"CS_TemporalResolve1_Alpha") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
     } else if has(b"CS_TemporalResolve2_Water") {
@@ -339,21 +341,19 @@ pub(crate) const FALLBACK_CAMERA: [f32; 2] = [0.1, 0.45];
 /// Full camera frame decoded from the title's 288-byte view constants buffer
 /// (basis vectors, world camera position solved from frustum planes 0..2, and
 /// perspective parameters). Mirrors `decode_view288` in `SOURCE_EXT`.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-struct CameraFrame {
-    pos: [f32; 3],
-    right: [f32; 3],
-    up: [f32; 3],
-    forward: [f32; 3],
-    tan_x: f32,
-    tan_y: f32,
-    near: f32,
-    far: f32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CameraFrame {
+    pub(crate) pos: [f32; 3],
+    pub(crate) right: [f32; 3],
+    pub(crate) up: [f32; 3],
+    pub(crate) forward: [f32; 3],
+    pub(crate) tan_x: f32,
+    pub(crate) tan_y: f32,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
 }
 
-#[cfg(test)]
-fn camera_frame_from_view(bytes: &[u8]) -> Option<CameraFrame> {
+pub(crate) fn camera_frame_from_view(bytes: &[u8]) -> Option<CameraFrame> {
     if bytes.len() < 224 {
         return None;
     }
@@ -538,6 +538,25 @@ fn laser_depth_on() -> bool {
 
 fn particle_depth_on() -> bool {
     crate::live::PARTICLE_DEPTH.get()
+}
+
+/// Default upper-bound multiple for volumetric air scattering indoors when
+/// `VICTORY_AMBIENT_AIR` is not set (`0` or `off` turns it off).
+const AIR_DEFAULT: f32 = 2.5;
+
+/// The air scattering stand-in for the run's start (`VICTORY_AMBIENT_AIR`):
+/// upper-bound multiple of the light around (unset or `on`: [`AIR_DEFAULT`];
+/// `0` or `off`: off).
+pub(crate) fn air_at_start() -> f32 {
+    air_parse(std::env::var("VICTORY_AMBIENT_AIR").ok().as_deref())
+}
+
+fn air_parse(set: Option<&str>) -> f32 {
+    match set.map(str::trim) {
+        None | Some("") | Some("on") => AIR_DEFAULT,
+        Some("0") | Some("off") => 0.0,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+    }
 }
 
 /// Default upper-bound multiple for the alpha light froxels when
@@ -880,6 +899,19 @@ float sky_lit() {
     return sky_lit_of(title_light());
 }
 
+// Upper bound blending indoor `cap` toward `has` (the title's sky-probe
+// radiance) as sky visibility `open` grows: log-space indoors (`lit == 0`) so
+// a bright daytime sky probe seen through a small doorway or window never
+// blows out a dark room into white speckles, becoming linear outdoors.
+float sky_top(float cap, float has, float open, float lit) {
+    float hi = max(has, cap);
+    float lo = max(cap, 1e-4);
+    float t = saturate(open);
+    float s = saturate(lit);
+    float log_top = lo * exp2(log2(max(hi / lo, 1.0)) * lerp(t * t, t, s));
+    return lerp(log_top, lerp(cap, hi, t), s);
+}
+
 // The garbage of the probes' memory on AMD: pure hot magenta (R ~= B, G ~= 0).
 // Kept narrow enough that real violet/purple twilight sky light is not flagged.
 bool garbage(float3 c) {
@@ -948,6 +980,37 @@ void around(int2 p, float2 size, float z, float noise, out uint q[4], out float 
         w[k] = (b.x * b.y + 1e-3) / (0.02 + abs(there - z) / z);
         q[k] = uint(at.y * PX + at.x);
     }
+}
+
+// Projective depth check for forward reflected rays (`r.z > 0`): verifies that
+// marching from `c` along `r` actually reaches sky (`z > 900`) on screen
+// without hitting an indoor wall, ceiling or foreground obstacle first.
+float ray_sky_gate(float3 c, float3 r, float2 size) {
+    float3 far_pt = c + r * 500.0;
+    if (far_pt.z <= max(near, 0.05)) return 0.0;
+    float aspect = size.x / max(size.y, 1.0);
+    float2 uv = float2(far_pt.x / (far_pt.z * tan_y * aspect), -far_pt.y / (far_pt.z * tan_y)) * 0.5 + 0.5;
+    float2 edge = max(abs(uv - 0.5) - 0.5, 0.0);
+    float in_view = 1.0 - smoothstep(0.0, 0.12, length(edge));
+    if (in_view <= 0.0) return 0.0;
+    int2 sp = int2(uv * size);
+    int step_px = max(int(size.y * 0.008), 2);
+    float s0 = seen(sp, size).z > 900.0 ? 1.0 : 0.0;
+    float s1 = seen(sp + int2(step_px, 0), size).z > 900.0 ? 1.0 : 0.0;
+    float s2 = seen(sp - int2(step_px, 0), size).z > 900.0 ? 1.0 : 0.0;
+    float s3 = seen(sp + int2(0, step_px), size).z > 900.0 ? 1.0 : 0.0;
+    float s4 = seen(sp - int2(0, step_px), size).z > 900.0 ? 1.0 : 0.0;
+    float hit_sky = (s0 * 2.0 + s1 + s2 + s3 + s4) * (1.0 / 6.0);
+    if (hit_sky <= 0.0) return 0.0;
+    float3 mid_pt = c + r * min(c.z * 0.75 + 0.5, 6.0);
+    if (mid_pt.z > max(near, 0.05)) {
+        float2 mid_uv = float2(mid_pt.x / (mid_pt.z * tan_y * aspect), -mid_pt.y / (mid_pt.z * tan_y)) * 0.5 + 0.5;
+        if (mid_uv.x >= 0.0 && mid_uv.x <= 1.0 && mid_uv.y >= 0.0 && mid_uv.y <= 1.0) {
+            float mid_z = seen(int2(mid_uv * size), size).z;
+            if (mid_z < mid_pt.z - 0.25 && mid_z < 900.0) hit_sky *= 0.15;
+        }
+    }
+    return hit_sky * in_view;
 }
 
 float3 unpack(uint v) {
@@ -1223,8 +1286,8 @@ void bound_alpha(uint3 at : SV_DispatchThreadID) {
     float3 est = lerp(cells[CELLS].rgb, seen_there, far);
     float est_luma = dot(est, LUMA);
     float cap = most * max(est_luma, place_title);
-    float open = max(view_open, local_sky * far);
-    float top = lerp(cap, max(has, cap), open);
+    float open = max(view_open, local_sky * far * lerp(0.35, 1.0, lit));
+    float top = sky_top(cap, has, open, lit);
     if (has > top) {
         float scale = top / max(has, 1e-6);
         float3 clamped = c * scale;
@@ -1358,7 +1421,7 @@ void sky_share(uint3 at : SV_DispatchThreadID) {
         float4 c = cells[CELLS + 1 + i];
         float3 d = c.xyz - p;
         float dd = dot(d, d);
-        float w = c.w / (dd + r2);
+        float w = (c.w / (dd + r2)) * (c.z > 900.0 ? 0.15 : 1.0);
         float3 dir = d / sqrt(dd + 0.25 * r2);
         float s = c.z > 900.0 ? w : 0.0;
         whole += w;
@@ -1467,8 +1530,40 @@ void mirror(uint3 at : SV_DispatchThreadID) {
     int2 p = int2(at.xy);
     float3 c;
     float3 n = normal_at(p, size, c);
-    // The sky itself.
-    if (c.z > 900.0) return;
+    // For opaque surfaces `c.z > 900` is the sky itself; for transparent
+    // surfaces (`jump > 0`: glass/water reading opaque depth) it is a window or
+    // doorway behind the pane, which still needs indoor sky-probe clamping.
+    if (c.z > 900.0) {
+        if (jump <= 0.0) return;
+        float3 was_bg = unpack(light[p]);
+        float has_bg = energy(was_bg);
+        if (has_bg <= 0.0) return;
+        float clear_bg = 0, counted_bg = 0;
+        for (uint kb = 0; kb < BANDS; kb++) {
+            float4 band_bg = sky[PX * PY + kb];
+            clear_bg += max(band_bg.x, 0.0) * band_bg.y;
+            counted_bg += band_bg.y;
+        }
+        float pt_bg = title_light();
+        float lit_bg = sky_lit_of(pt_bg);
+        float open_bg = 0.0;
+        if (constant >= 0.0) open_bg = max(open_bg, lit_bg * smoothstep(0.03, 0.15, clear_bg / max(counted_bg, 1.0)));
+        if (constant > -1.5) open_bg = max(open_bg, lit_bg * outdoors_of(pt_bg));
+        float3 room_bg = cells[CELLS].rgb * level;
+        float cap_bg = most * max(dot(room_bg, LUMA), pt_bg);
+        float top_bg = sky_top(cap_bg, has_bg, open_bg, lit_bg);
+        if (has_bg > top_bg) {
+            float scale_bg = top_bg / max(has_bg, 1e-6);
+            was_bg *= scale_bg;
+            float fl_bg = dot(room_bg, LUMA);
+            if (fl_bg > 1e-5) {
+                float3 tint_bg = room_bg * (top_bg / fl_bg);
+                was_bg = lerp(was_bg, tint_bg, smoothstep(0.45, 0.1, scale_bg));
+            }
+            light[p] = pack(was_bg);
+        }
+        return;
+    }
     float3 r = reflect(normalize(c), n);
     uint q[4];
     float w[4];
@@ -1494,17 +1589,21 @@ void mirror(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 1.5 * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all) * level;
-    // Where the sky is seen that way: by the points around for directions
-    // into the picture, by the view's bands of height for those back
-    // towards the eye (which the screen does not show).
-    float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum);
+    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    float lit = sky_lit_of(place_title);
+    // Where the sky is seen that way: by the points around (gated indoors by
+    // projective depth occlusion) for directions into the picture, and by the
+    // view's bands of height (only outdoors: indoors behind the camera is a
+    // wall, not the sky) for those back towards the eye.
+    float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum)
+        * lerp(ray_sky_gate(c, r, size), 1.0, lit);
     float4 lowest = sky[PX * PY];
     float b = saturate((r.y - lowest.z) / max(lowest.w - lowest.z, 1e-4)) * BANDS - 0.5;
     uint b0 = uint(clamp(floor(b), 0.0, BANDS - 1.0)), b1 = min(b0 + 1, BANDS - 1);
     float s0 = sky[PX * PY + b0].x, s1 = sky[PX * PY + b1].x;
     s0 = s0 < 0.0 ? max(s1, 0.0) : s0;
     s1 = s1 < 0.0 ? s0 : s1;
-    float far_open = lerp(s0, s1, saturate(b - float(b0)));
+    float far_open = lit * lerp(s0, s1, saturate(b - float(b0)));
     float open = lerp(far_open, near_open, saturate(r.z * 2.0));
     // Out of doors (sky in more than a few hundredths of the view) the
     // title's own stays: its sky probe is what is seen there more or less,
@@ -1518,11 +1617,6 @@ void mirror(uint3 at : SV_DispatchThreadID) {
     }
     // (constant below 0: not so, for the frame replayer's comparisons: as
     // when looking down at the road, no sky in the view.)
-    // Either only where this place's title light is the sky's (`sky_lit_of`):
-    // with the local gate on (`probe != 0`), shaded interiors (garages, tunnel
-    // mouths, under bridges) stay bounded even with daylight outside in view.
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
-    float lit = sky_lit_of(place_title);
     if (constant >= 0.0) open = max(open, lit * smoothstep(0.03, 0.15, clear / max(counted, 1.0)));
     // Out of doors by the title's own light too, which does not go when the
     // sky leaves the view (constant -2: not so either, to see what the bound
@@ -1532,7 +1626,7 @@ void mirror(uint3 at : SV_DispatchThreadID) {
     float has = energy(was);
     // No less than `most` times this place's title light either.
     float cap = most * max(dot(found, LUMA), place_title);
-    float top = lerp(cap, max(has, cap), open);
+    float top = sky_top(cap, has, open, lit);
     if (has > top) {
         float scale = top / max(has, 1e-6);
         was *= scale;
@@ -1616,6 +1710,15 @@ float sky_lit_of(float t) {
     float4 sky_probe = asfloat(stats.Load4(PROBE_AT));
     if (sky_probe.w <= 0.0) return 1.0;
     return smoothstep(LIT_FROM, LIT_TO, t / max(energy(sky_probe.rgb), 1e-6));
+}
+
+float sky_top(float cap, float has, float open, float lit) {
+    float hi = max(has, cap);
+    float lo = max(cap, 1e-4);
+    float t = saturate(open);
+    float s = saturate(lit);
+    float log_top = lo * exp2(log2(max(hi / lo, 1.0)) * lerp(t * t, t, s));
+    return lerp(log_top, lerp(cap, hi, t), s);
 }
 
 float noise_at(int2 p) {
@@ -1773,6 +1876,34 @@ void around(int2 p, float2 size, float z, float noise, out uint q[4], out float 
         q[k] = uint(at.y * PX + at.x);
     }
 }
+
+float ray_sky_gate(float3 c, float3 r, float2 size) {
+    float3 far_pt = c + r * 500.0;
+    if (far_pt.z <= max(near, 0.05)) return 0.0;
+    float aspect = size.x / max(size.y, 1.0);
+    float2 uv = float2(far_pt.x / (far_pt.z * tan_y * aspect), -far_pt.y / (far_pt.z * tan_y)) * 0.5 + 0.5;
+    float2 edge = max(abs(uv - 0.5) - 0.5, 0.0);
+    float in_view = 1.0 - smoothstep(0.0, 0.12, length(edge));
+    if (in_view <= 0.0) return 0.0;
+    int2 sp = int2(uv * size);
+    int step_px = max(int(size.y * 0.008), 2);
+    float s0 = seen(sp, size).z > 900.0 ? 1.0 : 0.0;
+    float s1 = seen(sp + int2(step_px, 0), size).z > 900.0 ? 1.0 : 0.0;
+    float s2 = seen(sp - int2(step_px, 0), size).z > 900.0 ? 1.0 : 0.0;
+    float s3 = seen(sp + int2(0, step_px), size).z > 900.0 ? 1.0 : 0.0;
+    float s4 = seen(sp - int2(0, step_px), size).z > 900.0 ? 1.0 : 0.0;
+    float hit_sky = (s0 * 2.0 + s1 + s2 + s3 + s4) * (1.0 / 6.0);
+    if (hit_sky <= 0.0) return 0.0;
+    float3 mid_pt = c + r * min(c.z * 0.75 + 0.5, 6.0);
+    if (mid_pt.z > max(near, 0.05)) {
+        float2 mid_uv = float2(mid_pt.x / (mid_pt.z * tan_y * aspect), -mid_pt.y / (mid_pt.z * tan_y)) * 0.5 + 0.5;
+        if (mid_uv.x >= 0.0 && mid_uv.x <= 1.0 && mid_uv.y >= 0.0 && mid_uv.y <= 1.0) {
+            float mid_z = seen(int2(mid_uv * size), size).z;
+            if (mid_z < mid_pt.z - 0.25 && mid_z < 900.0) hit_sky *= 0.15;
+        }
+    }
+    return hit_sky * in_view;
+}
 #endif
 
 #ifdef TALLY_RAW
@@ -1873,14 +2004,17 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID) {
     float3 found = all + 1.5 * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all) * level;
 
-    float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum);
+    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    float lit = sky_lit_of(place_title);
+    float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum)
+        * lerp(ray_sky_gate(c, r, size), 1.0, lit);
     float4 lowest = sky[PX * PY];
     float b = saturate((r.y - lowest.z) / max(lowest.w - lowest.z, 1e-4)) * BANDS - 0.5;
     uint b0 = uint(clamp(floor(b), 0.0, BANDS - 1.0)), b1 = min(b0 + 1, BANDS - 1);
     float s0 = sky[PX * PY + b0].x, s1 = sky[PX * PY + b1].x;
     s0 = s0 < 0.0 ? max(s1, 0.0) : s0;
     s1 = s1 < 0.0 ? s0 : s1;
-    float far_open = lerp(s0, s1, saturate(b - float(b0)));
+    float far_open = lit * lerp(s0, s1, saturate(b - float(b0)));
     float open = lerp(far_open, near_open, saturate(r.z * 2.0));
 
     float clear = 0, counted = 0;
@@ -1889,8 +2023,6 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID) {
         clear += max(bd.x, 0.0) * bd.y;
         counted += bd.y;
     }
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
-    float lit = sky_lit_of(place_title);
     open = max(open, lit * smoothstep(0.03, 0.15, clear / max(counted, 1.0)));
     open = max(open, lit * outdoors_of(place_title));
 
@@ -1898,7 +2030,7 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID) {
     if (!ok3(was)) was = 0.0;
     float has = energy(was);
     float cap = most * max(dot(found, LUMA), place_title);
-    float top = lerp(cap, max(has, cap), open);
+    float top = sky_top(cap, has, open, lit);
     if (has > top) {
         float scale = top / max(has, 1e-6);
         was *= scale;
@@ -2834,7 +2966,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 ReflectTarget::Water => water,
             };
             let skylit = REFLECT_SKYLIT.get() && views.probe.is_some();
-            reflect_words_gated(
+            let mut words = reflect_words_gated(
                 share,
                 REFLECT_MOST.get().max(0.0),
                 REFLECT_LEAST.get().max(0.0),
@@ -2843,7 +2975,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 1.0,
                 skylit,
                 local_gate,
-            )
+            );
+            // Non-opaque targets (glass/water) read opaque depth, so `c.z > 900`
+            // is a window/doorway behind the pane rather than the sky itself.
+            if k.target != ReflectTarget::Opaque {
+                words[12] = 1.0f32.to_bits();
+            }
+            words
         } else {
             let [strength, radius] = shade();
             let floats = [level, constant, strength, radius, camera[0], camera[1]];
@@ -3028,6 +3166,10 @@ mod tests {
         assert_eq!(
             role(b"..CS_TemporalResolveOpaque_FrameStatistics_4031.."),
             Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_PLAIN, depth: REFLECT_DEPTH }))
+        );
+        assert_eq!(
+            role(b"CS_TemporalResolve2_Alpha_77aa11cc"),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED, depth: REFLECT_DEPTH }))
         );
         assert_eq!(
             role(b"CS_TemporalResolve1_Alpha_34992f2b"),
@@ -3221,6 +3363,35 @@ mod tests {
         assert_eq!(alpha_parse(Some("on")), ALPHA_DEFAULT);
         assert_eq!(alpha_parse(Some("1.5")), 1.5);
         assert_eq!(alpha_parse(Some("-1")), 0.0);
+    }
+
+    #[test]
+    fn air_settings_and_sky_top_curve() {
+        assert_eq!(air_parse(None), AIR_DEFAULT);
+        assert_eq!(air_parse(Some("")), AIR_DEFAULT);
+        assert_eq!(air_parse(Some("on")), AIR_DEFAULT);
+        assert_eq!(air_parse(Some("0")), 0.0);
+        assert_eq!(air_parse(Some("off")), 0.0);
+        assert_eq!(air_parse(Some("1.75")), 1.75);
+        assert_eq!(air_parse(Some("-2")), 0.0);
+
+        let sky_top = |cap: f32, has: f32, open: f32, lit: f32| {
+            let hi = has.max(cap);
+            let lo = cap.max(1e-4);
+            let t = open.clamp(0.0, 1.0);
+            let s = lit.clamp(0.0, 1.0);
+            let exp = (t * t) * (1.0 - s) + t * s;
+            let log_top = lo * ((hi / lo).max(1.0).log2() * exp).exp2();
+            let lin_top = cap + (hi - cap) * t;
+            log_top + (lin_top - log_top) * s
+        };
+        // Indoors (lit = 0) with a bright sky probe (50) and 20% doorway visibility:
+        // stays near room cap (~0.066) instead of linear 10.04 blowout.
+        let indoor = sky_top(0.05, 50.0, 0.2, 0.0);
+        assert!(indoor > 0.05 && indoor < 0.1, "indoor top = {indoor}");
+        assert!((sky_top(0.05, 50.0, 0.0, 0.0) - 0.05).abs() < 1e-6);
+        // Outdoors (lit = 1, open = 1): full sky reflection preserved.
+        assert!((sky_top(0.05, 50.0, 1.0, 1.0) - 50.0).abs() < 1e-4);
     }
 
     #[test]

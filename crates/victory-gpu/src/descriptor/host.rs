@@ -1491,7 +1491,7 @@ fn holds_other(view: &View) -> bool {
 /// Whether a slot that shows a texture and is written with a view of
 /// another texture of the same dimension and format ([`Kin::Other`]: another
 /// level of detail of a tree, say) goes on showing the old one until the new
-/// one is shown (`VICTORY_KEEP_OTHER=1`; off by default; A/B-able). The
+/// one is shown (`VICTORY_KEEP_OTHER`, on by default; `0`: off; A/B-able). The
 /// console shows the new one at once; here it waits for its copy, and the
 /// slot showed the stand-in meanwhile, alpha 0.5 or 1 (and leaves cut out by
 /// it). The old copy is watched as [`keep_moved`]'s are, and kept for
@@ -1502,15 +1502,14 @@ fn keep_other() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_OTHER") {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_KEEP_OTHER"))
+    crate::toggled!("VICTORY_KEEP_OTHER")
 }
 
 /// The most a slot shows another texture by [`keep_other`]
-/// (`VICTORY_KEEP_OTHER_MS`, 1,000).
+/// (`VICTORY_KEEP_OTHER_MS`, 250).
 fn keep_other_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("VICTORY_KEEP_OTHER_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
+    *MS.get_or_init(|| std::env::var("VICTORY_KEEP_OTHER_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250))
 }
 
 /// Since the start, slots asked about by [`keep_other`]: kept, refused as
