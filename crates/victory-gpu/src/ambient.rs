@@ -3089,6 +3089,15 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
     pass().map(|p| (p.stats.clone(), p.cells.clone()))
 }
 
+/// Internal `stats`, `cells`, and `skies` buffers for `indoor_diag` readback.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn diag_buffers() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, &'static ID3D12Resource)> {
+    if !on() {
+        return None;
+    }
+    pass().map(|p| (&p.stats, &p.cells, &p.skies))
+}
+
 fn uav_barrier(list: &crate::host::rec::Rec) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
@@ -3207,6 +3216,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Role::Particle => particle_depth && DEPTH_CACHED.load(Ordering::Relaxed) && views.aux0.is_some(),
     };
     if !wanted {
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "not_wanted_or_not_ready");
         return false;
     }
     let kept = KEPT.load(Ordering::Relaxed);
@@ -3216,12 +3227,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     ) && constant == 0.0
         && !kept
     {
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "radiance_not_kept_yet");
         return false;
     }
     if matches!(role, Role::Resolve { .. }) && constant == 0.0 && !kept && !need_depth_cache {
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "resolve_waiting_for_kept");
         return false;
     }
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "air_off_or_constant");
         return false;
     }
     if role.is_reflect() && views.size != GATHERED_SIZE.lock().map_or([0; 2], |s| *s) {
@@ -3229,6 +3246,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         ONCE.call_once(|| {
             tracing::warn!(size = ?views.size, "no stand-in for the reflections: another size than the diffuse light's");
         });
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "reflect_size_mismatch");
         return false;
     }
     let camera = if crate::live::AMBIENT_CAMERA.get() {
@@ -3333,9 +3352,31 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     words[..15].copy_from_slice(&base);
                     // Wait for both `CS_RayMiss` (`u0`) and `sample_probe` (`stats`).
                     uav_barrier(l);
+                    #[cfg(feature = "diagnostics")]
+                    let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                        list,
+                        role,
+                        views,
+                        camera,
+                        &pass.stats,
+                        &pass.cells,
+                        &pass.skies,
+                        || {},
+                    );
                     bind_ext(&words, views.depth, meta, view_buf, views.image);
                     dispatch(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                     uav_barrier(l);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(tok) = diag_tok {
+                        crate::indoor_diag::end_ambient_sample(
+                            tok,
+                            list,
+                            views,
+                            &pass.stats,
+                            &pass.cells,
+                            &pass.skies,
+                        );
+                    }
                 } else if views.probe.is_some() {
                     uav_barriers(l, &[&pass.stats]);
                 }
@@ -3350,6 +3391,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 words[6] = views.size[0];
                 words[7] = views.size[1];
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                    list,
+                    role,
+                    views,
+                    camera,
+                    &pass.stats,
+                    &pass.cells,
+                    &pass.skies,
+                    || {},
+                );
                 bind_ext(&words, views.depth, views.depth, views.depth, views.image);
                 let pso = match views.format {
                     42 => &pass.secondary_u32,
@@ -3358,6 +3410,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 };
                 dispatch(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                if let Some(tok) = diag_tok {
+                    crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                }
                 return true;
             }
             Role::Lights => {
@@ -3462,12 +3518,38 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => {
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                    list,
+                    role,
+                    views,
+                    camera,
+                    &pass.stats,
+                    &pass.cells,
+                    &pass.skies,
+                    || {},
+                );
                 bind_main();
                 dispatch(&pass.air, w, h, views.slices.div_ceil(2));
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                if let Some(tok) = diag_tok {
+                    crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                }
             }
             Role::Alpha => {
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                    list,
+                    role,
+                    views,
+                    camera,
+                    &pass.stats,
+                    &pass.cells,
+                    &pass.skies,
+                    || {},
+                );
                 bind_main();
                 dispatch(
                     &pass.alpha,
@@ -3476,6 +3558,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     views.slices.div_ceil(2),
                 );
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                if let Some(tok) = diag_tok {
+                    crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                }
             }
             Role::Resolve { .. } => {
                 let do_estimate = (lit || any_extra) && constant == 0.0 && kept;
@@ -3500,6 +3586,25 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 let mut u0_synced = false;
                 if do_estimate && !use_raw_tally {
                     uav_barrier(l);
+                    u0_synced = true;
+                }
+                #[cfg(feature = "diagnostics")]
+                let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                    list,
+                    role,
+                    views,
+                    camera,
+                    &pass.stats,
+                    &pass.cells,
+                    &pass.skies,
+                    || {
+                        if !u0_synced {
+                            uav_barrier(l);
+                        }
+                    },
+                );
+                #[cfg(feature = "diagnostics")]
+                if diag_tok.is_some() {
                     u0_synced = true;
                 }
                 bind_main();
@@ -3572,6 +3677,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     dispatch(&pass.raise, w, h, 1);
                     uav_barrier(l);
                 }
+                #[cfg(feature = "diagnostics")]
+                if let Some(tok) = diag_tok {
+                    if !do_raise && !u0_synced {
+                        uav_barrier(l);
+                    }
+                    crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                }
             }
             Role::Reflect(k) => {
                 if k.target == ReflectTarget::Opaque {
@@ -3587,8 +3699,34 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     SKY_READY.store(true, Ordering::Relaxed);
                     if reflect > 0.0 {
                         uav_barrier(l);
+                        #[cfg(feature = "diagnostics")]
+                        let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                            list,
+                            role,
+                            views,
+                            camera,
+                            &pass.stats,
+                            &pass.cells,
+                            &pass.skies,
+                            || {},
+                        );
+                        #[cfg(feature = "diagnostics")]
+                        if diag_tok.is_some() {
+                            bind_main();
+                        }
                         dispatch(&pass.mirror, w, h, 1);
                         uav_barrier(l);
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(tok) = diag_tok {
+                            crate::indoor_diag::end_ambient_sample(
+                                tok,
+                                list,
+                                views,
+                                &pass.stats,
+                                &pass.cells,
+                                &pass.skies,
+                            );
+                        }
                     } else if reflect_skylit {
                         uav_barriers(l, &[&pass.skies, &pass.stats]);
                     } else {
@@ -3596,9 +3734,24 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     }
                 } else {
                     uav_barrier(l);
+                    #[cfg(feature = "diagnostics")]
+                    let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                        list,
+                        role,
+                        views,
+                        camera,
+                        &pass.stats,
+                        &pass.cells,
+                        &pass.skies,
+                        || {},
+                    );
                     bind_main();
                     dispatch(&pass.mirror, w, h, 1);
                     uav_barrier(l);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(tok) = diag_tok {
+                        crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                    }
                 }
             }
         }

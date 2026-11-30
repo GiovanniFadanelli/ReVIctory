@@ -4177,6 +4177,8 @@ impl State {
             self.keep_pyramid(list);
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let mut ambient_ran: Option<bool> = None;
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
             if matches!(role, crate::ambient::Role::Resolve { .. })
                 && crate::live::FRAMEGEN.get()
@@ -4185,7 +4187,12 @@ impl State {
             {
                 let _ = self.table_camera(t, crate::ambient::VIEW_RESOLVE, true);
             }
-            if crate::ambient::on() && self.ambient(list, p, role, [x, y, z]) {
+            let ran = crate::ambient::on() && self.ambient(list, p, role, [x, y, z]);
+            #[cfg(feature = "diagnostics")]
+            {
+                ambient_ran = Some(ran);
+            }
+            if ran {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
@@ -4193,6 +4200,8 @@ impl State {
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
         }
+        #[cfg(feature = "diagnostics")]
+        self.diag_after_compute(list, p, false, [x, y, z], ambient_ran);
     }
 
     /// With `VICTORY_RT_STAMPS`, a timestamp ahead of a dispatch of `p` if
@@ -4284,6 +4293,8 @@ impl State {
                 }
                 let Some(probe) = probe else {
                     once!("no sky probe after CS_RayMiss: another table");
+                    #[cfg(feature = "diagnostics")]
+                    crate::indoor_diag::note_ambient_skip(role, "raymiss_no_probe_and_no_2d_views");
                     return false;
                 };
                 return crate::ambient::after(list, role, &Views {
@@ -4422,6 +4433,8 @@ impl State {
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
+            #[cfg(feature = "diagnostics")]
+            crate::indoor_diag::note_ambient_skip(role, "missing_image_or_depth_in_table");
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
@@ -4432,6 +4445,8 @@ impl State {
             || volume != matches!(role, Role::Air | Role::Alpha)
         {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            #[cfg(feature = "diagnostics")]
+            crate::indoor_diag::note_ambient_skip(role, "image_format_or_size_mismatch");
             return false;
         }
         let feed_framegen = matches!(role, Role::Resolve { .. }) && crate::live::FRAMEGEN.get();
@@ -4622,6 +4637,195 @@ impl State {
             _ => false,
         };
         if done {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn diag_describe_view(&self, view: &View) -> String {
+        match view {
+            View::Shader(r, vd) | View::Unordered(r, _, vd) => {
+                let (vfmt, vdim) = vd.map_or((0, 0), |v| (crate::resource::pc_format(v[0]), v[1]));
+                match crate::resource::host_resource(*r as This) {
+                    Some(host) => {
+                        // SAFETY: live host resource.
+                        let d = unsafe { host.GetDesc() };
+                        format!(
+                            "Res({r:#x} {}x{}x{} dim={} fmt={}->{vfmt} vdim={vdim})",
+                            d.Width, d.Height, d.DepthOrArraySize, d.Dimension.0, d.Format.0
+                        )
+                    }
+                    None => format!("Res({r:#x} no_host vfmt={vfmt} vdim={vdim})"),
+                }
+            }
+            View::Placed(rw, res, d) => {
+                let addr = u64::from(d[10]) | u64::from(d[11]) << 32;
+                let rfmt = crate::resource::pc_format(res[8]);
+                let vfmt = crate::resource::pc_format(d[0]);
+                let host_id = if res[0] != 1 {
+                    crate::resource::texture_at_made(addr, res).map(|t| t as usize)
+                } else {
+                    None
+                };
+                format!(
+                    "Placed({}{addr:#x} k={} {}x{}x{} fmt={rfmt}->{vfmt} vdim={} host={host_id:#x?})",
+                    if *rw { "rw " } else { "" },
+                    res[0],
+                    res[4],
+                    res[6],
+                    res[7] & 0xffff,
+                    d[1],
+                )
+            }
+            View::Constant(addr, sz) => format!("CBuf({addr:#x} len={sz})"),
+            other => crate::descriptor::host::buffer_range(other)
+                .map_or_else(|| "other".into(), |(a, l)| format!("Buf({a:#x} len={l})")),
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn diag_table_bindings(&self, p: &HostPipeline, compute: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let views = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten();
+        for stage in &p.stages {
+            if !compute && stage.shader.stage != "pixel" && p.stages.iter().any(|s| s.shader.stage == "pixel") {
+                continue;
+            }
+            let st_ch = stage.shader.stage.chars().next().unwrap_or('?');
+            let t = stage.translated();
+            let mut used: Vec<_> = t
+                .used
+                .iter()
+                .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Srv | ResourceType::Uav))
+                .collect();
+            used.sort_unstable_by_key(|u| (u.kind == ResourceType::Srv, u.slot, u.table_offset_dwords));
+            for u in used.into_iter().take(28) {
+                let desc = match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(Root::Table(table)) => match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                        Some(v) => self.diag_describe_view(&v),
+                        None => "null_view".into(),
+                    },
+                    _ => "no_table".into(),
+                };
+                let kind = if u.kind == ResourceType::Uav { "UAV" } else { "SRV" };
+                out.push(format!("{st_ch}({},{}) {kind}={desc}", u.slot, u.table_offset_dwords));
+            }
+            if let Some(vh) = views {
+                let mut ud_added = 0usize;
+                for u in &t.host.user_data {
+                    if ud_added >= 8 {
+                        break;
+                    }
+                    let v = match u.root {
+                        RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
+                        _ => self.user_value(compute, u.slot, u.root, u.dword),
+                    };
+                    let index = if u.root == RootType::Table { v / 32 } else { v };
+                    if index > 0
+                        && let Some(slot_desc) = vh.describe_slot(index)
+                    {
+                        out.push(format!("{st_ch}[u{}->heap {index}: {slot_desc}]", u.index));
+                        ud_added += 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn diag_targets_summary(&self) -> String {
+        use std::fmt::Write;
+        let described = |t: usize| {
+            crate::resource::host_made(t as This).map(|r| {
+                // SAFETY: live resource.
+                let d = unsafe { r.GetDesc() };
+                format!("{t:#x}:{}x{}f{}", d.Width, d.Height, d.Format.0)
+            })
+        };
+        let mut s = String::new();
+        let rts: Vec<String> = self.targets.iter().filter_map(|&t| described(t)).collect();
+        let _ = write!(s, "[{}]", rts.join(","));
+        if let Some(dep) = described(self.depth) {
+            let _ = write!(s, "+D({dep})");
+        }
+        if let Some(sc) = self.scissors.first() {
+            let _ = write!(s, " sc({},{},{},{})", sc.left, sc.top, sc.right, sc.bottom);
+        }
+        s
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn diag_after_compute(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        indirect: bool,
+        groups: [u32; 3],
+        ambient_ran: Option<bool>,
+    ) {
+        let Some((info, uavs)) = crate::indoor_diag::note_compute_dispatch(
+            self.pipeline,
+            p,
+            indirect,
+            groups,
+            ambient_ran,
+            || self.diag_table_bindings(p, true),
+        ) else {
+            return;
+        };
+        if uavs.is_empty() || self.heaps[0] == 0 {
+            return;
+        }
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        let amb = crate::ambient::diag_buffers();
+        let mut changed = false;
+        for (slot, offset) in uavs.into_iter().take(3) {
+            let Some((uav_desc, uav_h)) = self.table_view(t, true, ResourceType::Uav, (slot, offset)) else {
+                continue;
+            };
+            let big_enough = if uav_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                uav_desc.Width >= 32 && uav_desc.Height >= 16
+            } else {
+                uav_desc.Width >= 64 && uav_desc.Height >= 64
+            };
+            if !big_enough {
+                continue;
+            }
+            // Look for a matching 2D R32_FLOAT scene depth SRV in the same shader's tables.
+            let depth_h = (uav_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+                .then(|| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                        .find_map(|u| {
+                            let (sd, sh) = self.table_view(t, true, ResourceType::Srv, (u.slot, u.table_offset_dwords))?;
+                            (sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                                && sd.Format.0 == 41
+                                && sd.Width == uav_desc.Width
+                                && sd.Height == uav_desc.Height)
+                                .then_some(sh)
+                        })
+                })
+                .flatten();
+            let camera = p
+                .stages
+                .first()
+                .and_then(|s| s.shader.ambient)
+                .and_then(|r| r.view_slot())
+                .and_then(|at| self.table_camera(t, at, false))
+                .unwrap_or([0.1, 0.45]);
+            let label = format!("{}({slot},{offset})", info.key);
+            if crate::indoor_diag::sample_compute_uav(list, label, &uav_desc, uav_h, depth_h, camera, amb) {
+                changed = true;
+            }
+        }
+        if changed {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
@@ -6105,6 +6309,15 @@ impl State {
         {
             self.light_probe(list, p, false);
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(p) = p {
+            crate::indoor_diag::note_graphics_draw(
+                self.pipeline,
+                p,
+                || self.diag_targets_summary(),
+                || self.diag_table_bindings(p, false),
+            );
+        }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
@@ -6421,14 +6634,22 @@ impl State {
         }
         if kind == DISPATCH {
             self.buffers_written();
+            #[cfg(feature = "diagnostics")]
+            let mut ambient_ran: Option<bool> = None;
             // The reflections' resolve runs indirectly (`crate::ambient`).
-            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && crate::ambient::on()
-                && self.ambient(list, p, role, [0, 0, 0])
-            {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+                let ran = crate::ambient::on() && self.ambient(list, p, role, [0, 0, 0]);
+                #[cfg(feature = "diagnostics")]
+                {
+                    ambient_ran = Some(ran);
+                }
+                if ran {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
             }
+            #[cfg(feature = "diagnostics")]
+            self.diag_after_compute(list, p, true, [max, 0, 0], ambient_ran);
         } else {
             self.drew(list, Some(p));
         }

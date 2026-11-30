@@ -40,6 +40,8 @@ mod faultbook;
 mod flash;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod flashrec;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod indoor_diag;
 #[cfg(windows)]
 mod bake;
 #[cfg(windows)]
