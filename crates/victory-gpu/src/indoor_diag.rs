@@ -47,7 +47,8 @@ use crate::ambient::{Role, Views};
 use crate::host::{HostList, coarse_ms, host, now_ms};
 use crate::pipeline::host::HostPipeline;
 
-const RING: usize = 64;
+const RING: usize = 192;
+const UAV_RING_LIMIT: usize = 160;
 const SLOT_WORDS: usize = 256;
 const SLOT_BYTES: u64 = (RING * SLOT_WORDS * 4) as u64;
 const HARVEST_DELAY_MS: u64 = 350;
@@ -787,17 +788,28 @@ fn role_meta(role: Role, views: &Views) -> Option<(usize, u32, &'static str, Var
     }
 }
 
-fn alloc_slot(now: u64) -> Option<(usize, u32)> {
+fn alloc_slot(now: u64, priority: bool) -> Option<(usize, u32)> {
     let seq64 = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
     let seq = (seq64 as u32).max(1);
-    let start = (seq64 as usize) % RING;
-    for step in 0..RING {
-        let idx = (start + step) % RING;
+    let cap = if priority { RING } else { UAV_RING_LIMIT };
+    let start = (seq64 as usize) % cap;
+    for step in 0..cap {
+        let idx = (start + step) % cap;
         if SLOT_STATE[idx]
             .compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
             return Some((idx, seq));
+        }
+    }
+    if priority {
+        for idx in UAV_RING_LIMIT..RING {
+            if SLOT_STATE[idx]
+                .compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some((idx, seq));
+            }
         }
     }
     let _ = now;
@@ -908,7 +920,7 @@ pub(crate) fn begin_ambient_sample(
         LAST_ROLE_MS[role_slot].store(now, Ordering::Relaxed);
     }
     let dp = diag_pass()?;
-    let (slot, seq) = alloc_slot(now)?;
+    let (slot, seq) = alloc_slot(now, true)?;
     sync_before();
     {
         let mut meta = slot_metas()[slot].lock().unwrap_or_else(|e| e.into_inner());
@@ -1019,7 +1031,7 @@ pub(crate) fn sample_compute_uav(
     let Some(dp) = diag_pass() else {
         return false;
     };
-    let Some((slot, seq)) = alloc_slot(now) else {
+    let Some((slot, seq)) = alloc_slot(now, false) else {
         return false;
     };
     {

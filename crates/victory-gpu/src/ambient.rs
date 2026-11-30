@@ -940,6 +940,15 @@ bool corrupt_rgb(float3 c) {
     return any(isnan(c)) || any(isinf(c)) || max(c.r, max(c.g, c.b)) > 1000.0 || garbage(c);
 }
 
+// Second-largest of four values via a branchless 4-input sorting network:
+// preserves 1D specular/lighting edges (where >= 2 of 4 cardinal neighbors are
+// bright) while rejecting isolated 1x1..3x3 probe/ray firefly dots.
+float second_of_4(float a, float b, float c, float d) {
+    float ab_hi = max(a, b), ab_lo = min(a, b);
+    float cd_hi = max(c, d), cd_lo = min(c, d);
+    return max(min(ab_hi, cd_hi), max(ab_lo, cd_lo));
+}
+
 // The octave of a brightness among BINS (0: black, below 2^-16).
 uint octave(float l) {
     return l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
@@ -963,9 +972,10 @@ float quantile(uint bins[BINS], float share) {
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    int2 cp = clamp(p, int2(0, 0), int2(size) - 1);
+    float d = depth.Load(int3(cp, 0));
     float z = min(near / max(d, 1e-7), 1000.0);
-    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    float2 ndc = (float2(cp) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 
@@ -1044,6 +1054,10 @@ uint pack(float3 c) {
     if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+float clean_energy(uint v) {
+    float3 c = unpack(v);
+    return corrupt_rgb(c) ? 0.0 : energy(c);
 }
 
 #ifdef KEEP
@@ -1334,6 +1348,10 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     alpha_light.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
     float3 c = alpha_light[at];
+    if (corrupt_rgb(c) || any(c < 0.0)) {
+        alpha_light[at] = float3(0.0, 0.0, 0.0);
+        return;
+    }
     float has = energy(c);
     if (has <= 0.0) return;
 
@@ -1361,7 +1379,14 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
 
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    // Gate `LOCAL_AT` by actual sky presence (`sky_here`) so an indoor lamp or
+    // leaked sun sliver in a closed room (`gt == 0`, `gs_alpha_sky == 0`,
+    // `local_sky == 0`) cannot masquerade as open outdoor sky.
+    float gt = title_light();
+    float gl = sky_lit_of(gt);
+    float sky_here = max(gl, max(gs_alpha_sky, saturate(local_sky * 3.0)));
+    float raw_place = local_w > 0.0 ? local_sum / local_w : gt;
+    float place_title = lerp(gt, raw_place, sky_here);
     float lit = sky_lit_of(place_title);
     float view_open = max(lit * gs_alpha_sky, lit * outdoors_of(place_title));
     if (view_open >= 1.0) return;
@@ -1411,7 +1436,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
             for (int i = 0; i < N; i++) {
                 float a = i * 2.399963 + noise * 6.2831853;
                 float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-                float3 v = seen(p + int2(round(o)), size) - c;
+                int2 sp = p + int2(round(o));
+                if (sp.x < 0 || sp.y < 0 || sp.x >= int(width) || sp.y >= int(height)) continue;
+                float3 v = seen(sp, size) - c;
                 float vv = dot(v, v);
                 float over = dot(v, n) - 0.004 * c.z - 0.005;
                 sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
@@ -1442,25 +1469,26 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 was = unpack(light[p]);
     // Filter corrupted/uninitialized probes (magenta or 0xffffffff white) on AMD.
     bool is_bad = corrupt_rgb(was);
-    if (is_bad) was = 0.0;
+    if (is_bad) was = float3(0.0, 0.0, 0.0);
     float left = dot(was, LUMA);
-    float has = left;
+    float has = energy(was);
     float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
     float typical = title_light() * ramp;
-    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, has / typical) : 1.0;
+    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, left / typical) : 1.0;
     float est_u = max(dot(found_u, LUMA), 1e-6);
+    float gl = sky_lit();
     // Indoors (`sky_lit() == 0`), tighter spike bound kills isolated bright
     // probe speckles on dark walls while preserving outdoor sun/sky contrast.
-    float room_most = lerp(min(most, 1.5), most, sky_lit());
+    float room_most = lerp(min(most, 1.5), most, gl);
     float most_r = lerp(1.0, room_most, ramp);
     bool is_probe = probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0;
 
-    // Since 0 <= open <= 1, `estimate <= est_u`: when `typical >= est_u`,
-    // `hole == 0`, and `typical * room_most >= est_u * most_r`, crease AO cannot
-    // change `lack`, `top`, or `written` (outdoors: skips 12-tap SSAO).
+    // `top` uses smooth `est_u` (without noisy 12-tap SSAO `open`) so clamping
+    // backlit doors or walls never stamps undenoised per-pixel AO stipple;
+    // when `typical >= est_u` and `hole == 0`, `lift == 0` so SSAO is skipped.
     float open = 1.0;
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0
-        && (is_probe || typical < est_u || hole > 0.0 || typical * room_most < est_u * most_r))
+        && (is_probe || typical < est_u || hole > 0.0))
     {
         float ao_sum = 0.0;
         const int N = 12;
@@ -1468,7 +1496,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+            int2 sp = p + int2(round(o));
+            if (sp.x < 0 || sp.y < 0 || sp.x >= int(width) || sp.y >= int(height)) continue;
+            float3 v = seen(sp, size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             ao_sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
@@ -1477,7 +1507,20 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 found = found_u * open;
     float estimate = max(dot(found, LUMA), 1e-6);
-    float top = max(estimate * most_r, typical * room_most);
+    float top = max(est_u * most_r, typical * room_most);
+    // Reject isolated 1x1..2x2 probe firefly speckles indoors even near lamps.
+    if (gl < 0.5 && has > 1.0) {
+        int2 lim = int2(int(width) - 1, int(height) - 1);
+        float nb2 = second_of_4(
+            clean_energy(light[clamp(p + int2(-3, 0), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2( 3, 0), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2(0, -3), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2(0,  3), int2(0, 0), lim)])
+        );
+        if (has > nb2 * 5.0 + 0.5) {
+            top = min(top, max(nb2 * 1.5 + 0.05, est_u * most_r));
+        }
+    }
     float lack = saturate(1.0 - typical / estimate);
     float lift = max(lack, hole);
     bool clamped = has > top;
@@ -1801,15 +1844,24 @@ void mirror(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (at.x >= width || at.y >= height) return;
     float2 size = float2(width, height);
     int2 p = int2(at.xy);
+    // Sanitize NaN/Inf/magenta/>1000 garbage before any sky-open early return so
+    // corrupted RDNA4 reflection texels (`1472..65408`) never leak onto screen.
+    float3 was = unpack(light[p]);
+    bool is_bad = corrupt_rgb(was);
+    if (is_bad) was = float3(0.0, 0.0, 0.0);
+
     float3 c = seen(p, size);
     // For opaque surfaces `c.z > 900` is the sky itself (checked before loading
     // 4 neighbor depths); for transparent surfaces (`jump > 0`: glass/water
     // reading opaque depth) it is a window or doorway behind the pane, which
     // still needs indoor sky-probe clamping.
     if (c.z > 900.0) {
-        if (jump <= 0.0) return;
-        float3 was_bg = unpack(light[p]);
-        if (corrupt_rgb(was_bg)) { light[p] = 0; return; }
+        if (jump <= 0.0) {
+            if (is_bad) light[p] = 0u;
+            return;
+        }
+        if (is_bad) { light[p] = 0u; return; }
+        float3 was_bg = was;
         float has_bg = energy(was_bg);
         if (has_bg <= 0.0) return;
         float pt_bg = title_light();
@@ -1835,9 +1887,11 @@ void mirror(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint q[4];
     float w[4];
     around(p, size, c.z, noise_at(p), q, w);
-    float local_sum = 0, local_w = 0;
-    if (probe != 0u) {
-        for (int k = 0; k < 4; k++) {
+    float local_sum = 0, local_w = 0, local_sky = 0, w_tot = 0;
+    for (int k = 0; k < 4; k++) {
+        local_sky += w[k] * saturate(sky[q[k]].w);
+        w_tot += w[k];
+        if (probe != 0u) {
             float4 lt = sky[LOCAL_AT + q[k]];
             if (lt.y > 0.0) {
                 local_sum += w[k] * lt.x;
@@ -1845,13 +1899,24 @@ void mirror(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
     }
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    local_sky /= max(w_tot, 1e-6);
+    float gt = title_light();
+    float gl = sky_lit_of(gt);
+    // Gate `LOCAL_AT` by actual sky presence (`sky_here`) so an indoor lamp or
+    // leaked sun sliver in a dark room cannot open `view_open = 1` or blow `cap`
+    // up to daytime sky levels.
+    float sky_here = max(gl, max(gs_msky_open, saturate(local_sky * 3.0)));
+    float raw_place = local_w > 0.0 ? local_sum / local_w : gt;
+    float place_title = lerp(gt, raw_place, sky_here);
     float lit = sky_lit_of(place_title);
     float view_open = 0.0;
     if (constant >= 0.0) view_open = max(view_open, lit * gs_msky_open);
     if (constant > -1.5) view_open = max(view_open, lit * outdoors_of(place_title));
-    // Local-gate outdoor fast path: skip neighbor depths, SH, unpack, and write.
-    if (view_open >= 1.0 && air <= 0.0) return;
+    // Local-gate outdoor fast path: skip neighbor depths, SH, and tint math.
+    if (view_open >= 1.0 && air <= 0.0) {
+        if (is_bad) light[p] = 0u;
+        return;
+    }
 
     float3 l = seen(p + int2(-1, 0), size), r_nb = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d_nb = seen(p + int2(0, 1), size);
@@ -1888,15 +1953,33 @@ void mirror(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     s1 = s1 < 0.0 ? s0 : s1;
     float far_open = lit * lerp(s0, s1, saturate(b - float(b0)));
     float open = max(lerp(far_open, near_open, saturate(r.z * 2.0)), view_open);
-    if (open >= 1.0 && air <= 0.0) return;
+    if (open >= 1.0 && air <= 0.0) {
+        if (is_bad) light[p] = 0u;
+        return;
+    }
 
-    float3 was = unpack(light[p]);
-    bool is_bad = corrupt_rgb(was);
-    if (is_bad) was = 0.0;
     float has = energy(was);
-    // No less than `most` times this place's title light either.
-    float cap = most * max(dot(found, LUMA), place_title);
+    float found_l = dot(found, LUMA);
+    float bounded_place = lerp(
+        min(raw_place, max(found_l * 2.5, dot(cells[CELLS].rgb, LUMA) * 4.0 + 0.02)),
+        raw_place,
+        sky_here
+    );
+    float cap = most * max(found_l, bounded_place);
     float top = sky_top(cap, has, open, lit);
+    // Reject isolated 1x1..2x2 reflection firefly dots / grazing sparks indoors.
+    if (lit < 0.5 && has > 1.0) {
+        int2 lim = int2(int(width) - 1, int(height) - 1);
+        float nb2 = second_of_4(
+            clean_energy(light[clamp(p + int2(-3, 0), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2( 3, 0), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2(0, -3), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2(0,  3), int2(0, 0), lim)])
+        );
+        if (has > nb2 * 5.0 + 0.5) {
+            top = min(top, max(nb2 * 1.5 + 0.05, found_l * most));
+        }
+    }
     bool modified = is_bad;
     if (has > top) {
         float scale = top / max(has, 1e-6);
@@ -2024,6 +2107,10 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+float clean_energy(uint v) {
+    float3 c = unpack(v);
+    return corrupt_rgb(c) ? 0.0 : energy(c);
+}
 
 struct CamFrame {
     float3 pos;
@@ -2112,8 +2199,9 @@ float cached_z_at(int2 p) {
 }
 
 float3 cached_pos_vs(CamFrame cf, int2 p) {
-    float z = cached_z_at(p);
-    float2 ndc = (float2(p) + 0.5) / float2(CACHED_W, CACHED_H) * 2.0 - 1.0;
+    int2 cp = clamp(p, int2(0, 0), int2(CACHED_W - 1, CACHED_H - 1));
+    float z = cached_z_at(cp);
+    float2 ndc = (float2(cp) + 0.5) / float2(CACHED_W, CACHED_H) * 2.0 - 1.0;
     return float3(ndc.x * cf.tan_x * z, -ndc.y * cf.tan_y * z, z);
 }
 
@@ -2134,9 +2222,10 @@ float3 cached_normal_ws(CamFrame cf, int2 p) {
 Texture2D<float> depth : register(t0);
 
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    int2 cp = clamp(p, int2(0, 0), int2(size) - 1);
+    float d = depth.Load(int3(cp, 0));
     float z = min(near / max(d, 1e-7), 1000.0);
-    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    float2 ndc = (float2(cp) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 
@@ -2282,14 +2371,20 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (probe == 0u && air <= 0.0 && gs_rglobal_open >= 1.0) return;
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
+    float3 raw_was = ray_out[p];
+    bool bad = corrupt_rgb(raw_was) || any(raw_was < 0.0);
+    float3 was = bad ? float3(0.0, 0.0, 0.0) : raw_was;
     uint packed = ray_meta.Load(int3(p, 0));
     // (packed >> 30) == 1 marks an SSR hit; only missed rays are bounded.
-    if ((packed >> 30) == 1u) return;
+    if ((packed >> 30) == 1u) {
+        if (bad) ray_out[p] = float3(0.0, 0.0, 0.0);
+        return;
+    }
     float2 size = float2(width, height);
     float3 c = seen(p, size);
     if (c.z > 900.0) {
-        float3 was_bg = max(ray_out[p], 0.0);
-        if (corrupt_rgb(was_bg)) { ray_out[p] = 0.0; return; }
+        if (bad) { ray_out[p] = float3(0.0, 0.0, 0.0); return; }
+        float3 was_bg = was;
         float has_bg = energy(was_bg);
         if (has_bg <= 0.0) return;
         float clear_bg = 0, counted_bg = 0;
@@ -2323,9 +2418,11 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint q[4];
     float w[4];
     around(p, size, c.z, noise_at(p), q, w);
-    float local_sum = 0, local_w = 0;
-    if (probe != 0u) {
-        for (int k = 0; k < 4; k++) {
+    float local_sum = 0, local_w = 0, local_sky = 0, w_tot = 0;
+    for (int k = 0; k < 4; k++) {
+        local_sky += w[k] * saturate(sky[q[k]].w);
+        w_tot += w[k];
+        if (probe != 0u) {
             float4 lt = sky[LOCAL_AT + q[k]];
             if (lt.y > 0.0) {
                 local_sum += w[k] * lt.x;
@@ -2333,10 +2430,18 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
     }
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    local_sky /= max(w_tot, 1e-6);
+    float gt = title_light();
+    float gl = sky_lit_of(gt);
+    float sky_here = max(gl, max(gs_rsky_open, saturate(local_sky * 3.0)));
+    float raw_place = local_w > 0.0 ? local_sum / local_w : gt;
+    float place_title = lerp(gt, raw_place, sky_here);
     float lit = sky_lit_of(place_title);
     float view_open = max(lit * gs_rsky_open, lit * outdoors_of(place_title));
-    if (view_open >= 1.0 && air <= 0.0) return;
+    if (view_open >= 1.0 && air <= 0.0) {
+        if (bad) ray_out[p] = float3(0.0, 0.0, 0.0);
+        return;
+    }
 
     // Unpack CS_RayMiss's exact 12+12-bit octahedral world ray direction.
     float ox = float(packed & 0xfffu) * (2.0 / 4095.0) - 1.0;
@@ -2376,13 +2481,19 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     s1 = s1 < 0.0 ? s0 : s1;
     float far_open = lit * lerp(s0, s1, saturate(b - float(b0)));
     float open = max(lerp(far_open, near_open, saturate(r.z * 2.0)), view_open);
-    if (open >= 1.0 && air <= 0.0) return;
+    if (open >= 1.0 && air <= 0.0) {
+        if (bad) ray_out[p] = float3(0.0, 0.0, 0.0);
+        return;
+    }
 
-    float3 raw_was = ray_out[p];
-    bool bad = corrupt_rgb(raw_was) || any(raw_was < 0.0);
-    float3 was = bad ? float3(0, 0, 0) : raw_was;
     float has = energy(was);
-    float cap = most * max(dot(found, LUMA), place_title);
+    float found_l = dot(found, LUMA);
+    float bounded_place = lerp(
+        min(raw_place, max(found_l * 2.5, dot(cells[CELLS].rgb, LUMA) * 4.0 + 0.02)),
+        raw_place,
+        sky_here
+    );
+    float cap = most * max(found_l, bounded_place);
     float top = sky_top(cap, has, open, lit);
     bool modified = bad;
     if (has > top) {
@@ -2426,7 +2537,9 @@ float3 secondary_shade(int2 p, float3 was) {
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+            int2 sp = p + int2(round(o));
+            if (sp.x < 0 || sp.y < 0 || sp.x >= int(width) || sp.y >= int(height)) continue;
+            float3 v = seen(sp, size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
