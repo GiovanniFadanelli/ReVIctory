@@ -69,7 +69,12 @@ impl FsrPreset {
     }
 
     pub(super) fn render_size(self) -> [u32; 2] {
-        [3840.0, 2160.0].map(|size| (size * self.render_scale()) as u32)
+        self.render_size_for((3840, 2160))
+    }
+
+    /// The size the title renders at for an output of `output`.
+    pub(super) fn render_size_for(self, output: (u32, u32)) -> [u32; 2] {
+        [output.0 as f32, output.1 as f32].map(|size| (size * self.render_scale()) as u32)
     }
 }
 
@@ -142,8 +147,7 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
         preset = preset.name(),
         quality = preset.mode(),
         expected_render = ?preset.render_size(),
-        output = ?[3840, 2160],
-        "Selected Series X FSR with the stock 4K frontend"
+        "Selected Series X FSR with the stock 4K frontend (output size: VICTORY_OUTPUT, 3840x2160 without it)"
     );
     Ok(())
 }

@@ -103,7 +103,7 @@ impl Front {
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
-            self.hand_over();
+            self.hand_over(None);
         }
     }
 
@@ -126,21 +126,22 @@ impl Front {
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
         if self.words.len() >= CHUNK {
-            self.hand_over();
+            self.hand_over(None);
         }
     }
 
-    fn hand_over(&mut self) {
+    fn hand_over(&mut self, external: Option<crate::external::Work>) {
         let Some(recording) = &self.recording else { return };
-        if self.words.is_empty() {
+        if self.words.is_empty() && external.is_none() {
             return;
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        let chunk = Chunk { words, external };
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push_back(chunk);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -156,7 +157,7 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        self.hand_over();
+        self.hand_over(None);
     }
 }
 
@@ -411,9 +412,14 @@ const LONG_LIST_US: u64 = 8_000;
 /// would take away; the rest of the lateness is translation itself.
 static QUEUED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+struct Chunk {
+    words: Vec<u64>,
+    external: Option<crate::external::Work>,
+}
+
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<Chunk>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -543,7 +549,8 @@ impl Recording {
                 self.began.store(micros_now(), Relaxed);
             }
             let waited = WAITED.get();
-            let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let Chunk { words: stream, external } = chunk;
+            let (calls, closed, work) = translate(back, &stream, external, || self.abandoned.load(Acquire));
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
             let us = began.elapsed().as_micros() as u64;
@@ -552,7 +559,7 @@ impl Recording {
             self.busy.fetch_add(us, Relaxed);
             self.calls.fetch_add(calls, Relaxed);
             let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
+            inner.kept.push(stream);
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
@@ -582,7 +589,12 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        let mut streams = std::mem::take(&mut inner.kept);
+        for Chunk { words, external } in inner.chunks.drain(..) {
+            drop(external);
+            streams.push(words);
+        }
+        give_back(streams);
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -773,7 +785,7 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     if front.closed {
         return None;
     }
-    front.hand_over();
+    front.hand_over(None);
     let recording = front.recording.as_ref()?;
     let mut inner = held(&recording.inner);
     if inner.scheduled {
@@ -782,6 +794,18 @@ pub(crate) fn for_external(this: This) -> Option<This> {
         inner.waiting_for_back = false;
     }
     (inner.back != 0).then_some(inner.back as This)
+}
+
+pub(crate) fn can_defer_external(this: This) -> bool {
+    if this.is_null() || super::host_list(this).is_some() {
+        return false;
+    }
+    let front = front(this);
+    !front.closed && front.recording.is_some()
+}
+
+pub(crate) fn defer_external(this: This, work: crate::external::Work) {
+    front(this).hand_over(Some(work));
 }
 
 /// An argument as a word.
@@ -1107,7 +1131,12 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, whether the last one
 /// closed it, and how many of them drew or dispatched. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64) {
+fn translate(
+    list: This,
+    stream: &[u64],
+    external: Option<crate::external::Work>,
+    left: impl Fn() -> bool,
+) -> (u64, bool, u64) {
     let (mut i, mut calls, mut closed, mut work) = (0, 0, false, 0);
     let mut skip = left();
     while i < stream.len() {
@@ -1214,6 +1243,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             }
             _ => {}
         }
+    }
+    if let Some(ext_work) = external.filter(|_| !left()) {
+        crate::external::record_into(list, ext_work);
+        calls += 1;
+        work += 1;
     }
     (calls, closed, work)
 }

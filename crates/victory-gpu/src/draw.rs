@@ -940,6 +940,9 @@ mod heap_range_tests {
 pub(crate) static HEAP_TEXTURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+/// Passes held to the world's few milliseconds ([`world_stage_ms`]), since
+/// the last frame line.
+pub(crate) static HEAP_TEXTURES_WORLD: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
@@ -3023,7 +3026,10 @@ impl State {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
         } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            // In the world, no more than the main pass may take ([`world_stage_ms`]).
+            let world_ms = world_stage_ms();
+            let ms = if world_ms > 0 && world_frame(frame) { early_ms.min(world_ms) } else { early_ms };
+            (ms, 64 << 20)
         } else {
             return;
         };
@@ -3428,16 +3434,26 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
+        static SPAN_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let asked_span = *SPAN_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok())
+        });
+        let world = asked_span.is_none() && world_stage_ms() > 0 && world_frame(frame);
+        let span = std::time::Duration::from_millis(if world { world_stage_ms() } else { asked_span.unwrap_or(250) });
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget. (In the world
+        // the bytes alone: the time is what the frame waits for.)
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = if catchup && on_time >= 1024 {
+            (per_frame * 3, if world { span } else { span * 3 })
+        } else {
+            (per_frame, span)
+        };
+        if world {
+            HEAP_TEXTURES_WORLD.fetch_add(1, Ordering::Relaxed);
+        }
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -7712,6 +7728,41 @@ fn frame_ms(frame: u64, now: u64) -> u64 {
         last.1 = now;
     }
     (last.2 as u64).max(1)
+}
+
+/// The milliseconds one pass of [`State::heap_textures`] may take in a frame
+/// of the world (`VICTORY_TEXTURE_WORLD_MS`, 3 if not given; 0: the loading
+/// budget in every frame, as before).
+pub(crate) fn world_stage_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_WORLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3)
+    })
+}
+
+fn world_draws() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_WORLD_DRAWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000)
+    })
+}
+
+fn world_frame(frame: u64) -> bool {
+    use std::sync::Mutex;
+    static SEEN: Mutex<(u64, u64, bool)> = Mutex::new((u64::MAX, 0, false));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (was, drawn_then, world) = *seen;
+    if was == frame {
+        return world;
+    }
+    let now = drawn();
+    let world = was != u64::MAX && frame > was && world_by_draws(now.saturating_sub(drawn_then), frame - was);
+    *seen = (frame, now, world);
+    world
+}
+
+fn world_by_draws(draws: u64, frames: u64) -> bool {
+    frames > 0 && draws / frames >= world_draws()
 }
 
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM

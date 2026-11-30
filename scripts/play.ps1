@@ -137,6 +137,7 @@ param(
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr3,
     [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '3',
     [switch]$FrameGen,
+    [string]$Output = '',
     [switch]$Borderless,
     [ValidateSet('series-x', 'series-s')][string]$Console,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -200,6 +201,7 @@ if ($Fsr3) {
     $Fsr4K = $Fsr3; $FsrVersion = '3'
 }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant(); $settings.VICTORY_FSR_VERSION = $FsrVersion }
+if ($Output) { $settings.VICTORY_OUTPUT = $Output }
 if ($FrameGen) {
     if (-not $Fsr4K) { Write-Host "-FrameGen needs -Fsr3 or -Fsr4K: frame generation takes the PC upscaler's depth and motion vectors."; exit 1 }
     $settings.VICTORY_FSR_FRAMEGEN = '1'

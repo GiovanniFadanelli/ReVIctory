@@ -84,6 +84,8 @@ pub(super) struct Choices {
     pub framegen: bool,
     /// Frame generation by FSR 3.1 where FSR 4's is offered too.
     pub framegen_3: bool,
+    /// An index of [`OUTPUTS`] (`0`: default 3840x2160).
+    pub output: usize,
     /// Milliseconds, as `VICTORY_FRAME_INTERVAL_MS` takes them.
     pub cap: String,
     pub series_s: bool,
@@ -106,8 +108,22 @@ pub(super) const PROFILES: [(&str, &str); 4] = [
     ("balanced", "FSR Balanced (1270p to 4K)"),
     ("performance", "FSR Performance (1080p to 4K)"),
 ];
-pub(super) const CAPS: [(&str, &str); 4] =
-    [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
+pub(super) const OUTPUTS: [(&str, &str, u32, &str); 5] = [
+    ("3840x2160", "3840x2160 (4K)", 2160, "4K"),
+    ("2560x1440", "2560x1440 (2K)", 1440, "2K"),
+    ("1920x1080", "1920x1080 (1080p)", 1080, "1080p"),
+    ("1664x936", "1664x936 (936p)", 936, "936p"),
+    ("1280x720", "1280x720 (720p)", 720, "720p"),
+];
+pub(super) const CAPS: [(&str, &str); 7] = [
+    ("33.333", "30 fps"),
+    ("25.000", "40 fps"),
+    ("22.222", "45 fps"),
+    ("16.667", "60 fps"),
+    ("11.111", "90 fps"),
+    ("8.333", "120 fps"),
+    ("0.000", "Uncapped"),
+];
 
 impl Default for Choices {
     fn default() -> Self {
@@ -117,6 +133,7 @@ impl Default for Choices {
             fsr4: true,
             framegen: false,
             framegen_3: false,
+            output: 0,
             cap: CAPS[0].0.into(),
             series_s: false,
             borderless: false,
@@ -158,6 +175,9 @@ impl Choices {
         let on = |key: &str, unset: bool| own.get(key).map_or(unset, |v| v == "1");
         c.exe = own.get("exe").cloned().unwrap_or_default();
         c.extra = own.get("extra").cloned().unwrap_or_default();
+        if let Some(out_spec) = own.get("output") {
+            c.output = OUTPUTS.iter().position(|(k, ..)| k == out_spec).unwrap_or(0);
+        }
         c.framegen_3 = on("framegen_3", c.framegen_3);
         c.series_s = on("series_s", c.series_s);
         c.borderless = on("borderless", c.borderless);
@@ -184,6 +204,7 @@ impl Choices {
         let bit = |b: bool| if b { "1" } else { "0" };
         let all = [
             ("exe", self.exe.as_str()),
+            ("output", OUTPUTS.get(self.output).map_or(OUTPUTS[0].0, |o| o.0)),
             ("framegen_3", bit(self.framegen_3)),
             ("series_s", bit(self.series_s)),
             ("borderless", bit(self.borderless)),
@@ -256,6 +277,9 @@ impl Choices {
         if self.framegen_3 {
             set("VICTORY_FRAMEGEN_VERSION", "3");
         }
+        if let Some(&(spec, ..)) = OUTPUTS.get(self.output).filter(|_| self.output != 0 && !self.series_s) {
+            set("VICTORY_OUTPUT", spec);
+        }
         set("VICTORY_FRAME_INTERVAL_MS", &self.cap);
         out.extend(extra(&self.extra));
         out
@@ -316,6 +340,7 @@ mod tests {
             fsr4: false,
             framegen: true,
             framegen_3: true,
+            output: 1,
             cap: "16.667".into(),
             series_s: true,
             borderless: true,
@@ -357,6 +382,11 @@ mod tests {
         assert_eq!(opt["VICTORY_CARD_BUFFERS_MIN_KB"], "256");
         assert_eq!(opt["VICTORY_LEGACY_MUL"], "data");
         assert!(!opt.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
+        // Non-4K output sets VICTORY_OUTPUT alongside PC FSR + FrameGen.
+        let qhd = Choices { fsr: 1, framegen: true, output: 1, ..Choices::default() }.settings(false);
+        assert_eq!(qhd["VICTORY_FSR_4K"], "quality");
+        assert_eq!(qhd["VICTORY_OUTPUT"], "2560x1440");
+        assert!(!s.contains_key("VICTORY_OUTPUT"));
         // Series S mode forces FSR 4K and frame generation off (FSR 4K is Series X only).
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
         assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));
