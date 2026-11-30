@@ -210,10 +210,13 @@ pub(crate) struct Stats {
     pub(crate) cores_pct: Vec<f32>,
     /// Bytes. A failed query is `None`, not 0.
     pub(crate) vram_local: Option<(u64, u64)>,
+    pub(crate) vram_reserved: Option<u64>,
     pub(crate) vram_dedicated: Option<u64>,
     pub(crate) vram_shared: Option<u64>,
     pub(crate) vram_parts: [u64; 4],
     pub(crate) vram_other: Option<u64>,
+    /// Other processes on the same adapter: `(estimated_total_bytes, top_processes)`.
+    pub(crate) vram_others: Option<(u64, Vec<(String, u64)>)>,
     pub(crate) commit: u64,
     pub(crate) ram_used: u64,
     pub(crate) ram_total: u64,
@@ -1129,7 +1132,23 @@ fn stats_tab(ui: &mut egui::Ui, s: &Stats) {
                     legend(ui, VIOLET_ACCENT, "BVH", format!("{:.1}G", gib(bvh)));
                     legend(ui, white_alpha(165), "Other", format!("{}G", gib_or(s.vram_other)));
                 });
-                ui.label(RichText::new(capacity).size(10.5).color(FAINT));
+                let cap_line = match s.vram_reserved {
+                    Some(res) if res > 0 => format!("{capacity} · reserved {:.1} GiB", gib(res)),
+                    _ => capacity,
+                };
+                ui.label(RichText::new(cap_line).size(10.5).color(FAINT));
+                if let Some((others_bytes, top)) = &s.vram_others
+                    && *others_bytes >= (64 << 20)
+                {
+                    let detail = if top.is_empty() {
+                        format!("Other apps {:.1} GiB", gib(*others_bytes))
+                    } else {
+                        let names = top.iter().map(|(n, b)| format!("{n} {:.1}G", gib(*b))).collect::<Vec<_>>().join(", ");
+                        format!("Other apps {:.1} GiB · {names}", gib(*others_bytes))
+                    };
+                    let col = if *others_bytes >= (1536 << 20) { AMBER } else { DIM };
+                    ui.label(RichText::new(detail).size(10.5).color(col));
+                }
                 ui.add_space(2.0);
                 hairline(ui);
                 ui.add_space(2.0);
@@ -2546,10 +2565,12 @@ pub(crate) mod tests {
             cpu_pct: 41.0,
             cores_pct: (0..16).map(|i| [62.0, 35.0, 91.0, 20.0, 48.0, 12.0, 70.0, 30.0][i % 8]).collect(),
             vram_local: Some((11_800 << 20, 13_400 << 20)),
+            vram_reserved: Some(7_700 << 20),
             vram_dedicated: Some(16 << 30),
             vram_shared: Some(900 << 20),
             vram_parts: [2_900 << 20, 4_100 << 20, 1_300 << 20, 800 << 20],
             vram_other: Some(2_700 << 20),
+            vram_others: None,
             commit: 33 << 30,
             ram_used: 41 << 30,
             ram_total: 64 << 30,

@@ -695,6 +695,7 @@ fn sweep() {
             && let Some(adapter) = &h.adapter
         {
             crate::vram::watch(adapter);
+            crate::vram::reserve(adapter);
         }
         h.video_memory()
     });
@@ -1285,15 +1286,20 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
-            let name = String::from_utf16_lossy(&desc.Description);
-            tracing::info!(
-                adapter = name.trim_end_matches('\0'),
-                vendor = format_args!("{:#06x}", desc.VendorId),
-                device = format_args!("{:#06x}", desc.DeviceId),
-                vram_mb = desc.DedicatedVideoMemory >> 20,
-                "host D3D12 adapter"
-            );
+        if let Some(adapter) = adapter.as_ref() {
+            if let Ok(desc) = adapter.GetDesc1() {
+                let name = String::from_utf16_lossy(&desc.Description);
+                tracing::info!(
+                    adapter = name.trim_end_matches('\0'),
+                    vendor = format_args!("{:#06x}", desc.VendorId),
+                    device = format_args!("{:#06x}", desc.DeviceId),
+                    vram_mb = desc.DedicatedVideoMemory >> 20,
+                    "host D3D12 adapter"
+                );
+            }
+            if crate::vram::on() {
+                crate::vram::watch(adapter);
+            }
         }
         tracing::info!("host D3D12 device ready");
         // Said once here rather than only as one refusal per pipeline
@@ -12117,7 +12123,7 @@ impl Host {
             return;
         };
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved",
             when,
             own[0] >> 20,
             own[1] >> 20,

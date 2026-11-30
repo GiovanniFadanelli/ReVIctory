@@ -560,10 +560,17 @@ impl Panel {
         s.cpu_pct = self.cpu.total_pct;
         s.cores_pct.clone_from(&self.cpu.cores_pct);
         s.vram_local = local.map(|v| (v.CurrentUsage, v.Budget));
+        s.vram_reserved = local.map(|v| v.CurrentReservation);
         s.vram_dedicated = dedicated;
         s.vram_shared = shared.map(|v| v.CurrentUsage);
         s.vram_parts = [rt_bytes, tex_bytes, buf_bytes, bvh_bytes];
         s.vram_other = local.map(|v| v.CurrentUsage.saturating_sub(known));
+        s.vram_others = local.and_then(|v| {
+            let sample = crate::others::last()?;
+            let total = sample.all.saturating_sub(v.CurrentUsage);
+            let top: Vec<(String, u64)> = sample.largest.into_iter().filter(|&(_, b)| b >= (16 << 20)).take(3).collect();
+            Some((total, top))
+        });
         s.commit = process_private_bytes();
         (s.ram_used, s.ram_total, s.commit_used, s.commit_total) = (ram_used, ram_total, commit_used, commit_total);
         s.texture_queue = crate::draw::HEAP_TEXTURES_QUEUE.each_ref().map(load);

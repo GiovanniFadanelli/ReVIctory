@@ -642,12 +642,76 @@ impl Spare {
 /// for being unused ([`trim_idle`]).
 pub(crate) static TRIMMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether this process reserves the local video memory Windows offers
+/// (`VICTORY_VRAM_RESERVE`, on; `0`: off). Calling
+/// `IDXGIAdapter3::SetVideoMemoryReservation` tells WDDM VidMM our minimum
+/// working set so background apps cannot trim our budget below it and idle
+/// background allocations are demoted out of VRAM first.
+pub(crate) fn reserve_on() -> bool {
+    crate::toggled!("VICTORY_VRAM_RESERVE")
+}
+
+/// Target local VRAM reservation in bytes, or `None` when the current
+/// reservation is already close enough to `available` (within 64 MiB and not
+/// above it).
+fn reservation_target(available: u64, current: u64) -> Option<u64> {
+    if available == 0 {
+        return None;
+    }
+    if current == 0 || current > available || available.abs_diff(current) >= (64 << 20) {
+        Some(available)
+    } else {
+        None
+    }
+}
+
+/// Last local VRAM reservation asked for, in bytes.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Reserves up to `AvailableForReservation` on the local VRAM segment
+/// (`VICTORY_VRAM_RESERVE`, on). Safe to call at startup and on budget changes.
+pub(crate) fn reserve(adapter: &IDXGIAdapter3) -> Option<u64> {
+    if !reserve_on() {
+        return None;
+    }
+    use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain query on a live adapter.
+    unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+    let want = match reservation_target(info.AvailableForReservation, info.CurrentReservation) {
+        Some(w) => w,
+        None => return Some(info.CurrentReservation),
+    };
+    // SAFETY: `want <= info.AvailableForReservation` on a live adapter.
+    match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) } {
+        Ok(()) => {
+            let prev = RESERVED.swap(want, Relaxed);
+            if prev == 0 || prev.abs_diff(want) >= (256 << 20) {
+                tracing::info!(
+                    reserved_mb = want >> 20,
+                    budget_mb = info.Budget >> 20,
+                    "reserved local video memory (VICTORY_VRAM_RESERVE)"
+                );
+            }
+            Some(want)
+        }
+        Err(e) => {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| {
+                tracing::warn!(error = %e, want_mb = want >> 20, "could not reserve local video memory (VICTORY_VRAM_RESERVE)");
+            });
+            None
+        }
+    }
+}
+
 /// Asks the system to set an event of ours whenever it changes the budget
 /// of the card's memory (`IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent`):
 /// [`budget_changed`] then says so within the sweep's next look.
 pub(crate) fn watch(adapter: &IDXGIAdapter3) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        reserve(adapter);
         // (What other programs hold of the card, which the budget leaves
         // out: `crate::others`.)
         // SAFETY: a plain query of a live adapter's description.
@@ -1262,5 +1326,32 @@ mod tests {
         // A block number the snapshot does not have: as a partial one.
         let order = drain_order(&[candidate(2, 9, MB)], &[6 * MB], BLOCK, false, true);
         assert_eq!(order, [(2, MB)]);
+    }
+
+    #[test]
+    fn reservation_target_updates_when_needed() {
+        assert_eq!(reservation_target(0, 0), None);
+        assert_eq!(reservation_target(8000 * MB, 0), Some(8000 * MB));
+        // Within 64 MiB and not exceeding available: no redundant call.
+        assert_eq!(reservation_target(8000 * MB, 7960 * MB), None);
+        // Exceeds available: shrink down to available.
+        assert_eq!(reservation_target(7500 * MB, 8000 * MB), Some(7500 * MB));
+        // Grew by >= 64 MiB: grow reservation.
+        assert_eq!(reservation_target(8200 * MB, 8000 * MB), Some(8200 * MB));
+    }
+
+    #[test]
+    fn reserves_local_vram_on_host_adapter() {
+        let Some(host) = crate::host::host() else { return };
+        if let Some([own, _]) = host.video_memory_groups() {
+            eprintln!(
+                "local VRAM: budget={} MB, used={} MB, available_for_reservation={} MB, reserved={} MB",
+                own[0] >> 20,
+                own[1] >> 20,
+                own[2] >> 20,
+                own[3] >> 20,
+            );
+            assert!(own[3] > 0, "CurrentReservation should be non-zero after Host init");
+        }
     }
 }
