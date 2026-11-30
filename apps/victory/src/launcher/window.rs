@@ -31,7 +31,9 @@ use windows_sys::Win32::UI::Shell::SHCreateMemStream;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::choices::{CAPS, Choices, PROFILES, extra};
-use super::{BUSY, Job, TITLE, home, keep, kept, start, wide};
+use super::{
+    BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, fmt_num, home, keep, kept, probe_cache, start, wide,
+};
 
 /// A job is over: its exit code, and what it was.
 pub(super) const DONE: u32 = WM_APP + 1;
@@ -130,6 +132,7 @@ enum What {
     Stream,
     Soft,
     Log,
+    GpuOpt,
     Safe,
     Defaults,
     // Game & Tools tab
@@ -174,7 +177,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 29] = [
+const WIDGETS: [Widget; 30] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
@@ -198,8 +201,9 @@ const WIDGETS: [Widget; 29] = [
     row(What::Stream, Tab::Performance, Kind::Switch, "Larger streaming limits", 146, "The game's streaming limits raised from the console's. Recommended."),
     row(What::Soft, Tab::Performance, Kind::Switch, "Software page table", 188, "Streams through a page table of ours: no freezes while driving. Recommended."),
     row(What::Log, Tab::Performance, Kind::Switch, "Write a log", 230, "A log of each run in the logs folder."),
-    button(What::Safe, Scope::Tab(Tab::Performance), "SAFE SETTINGS", [42, 326, 312, 40], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
-    button(What::Defaults, Scope::Tab(Tab::Performance), "RESTORE DEFAULTS", [370, 326, 312, 40], "Everything as it is recommended. The game's place stays."),
+    row(What::GpuOpt, Tab::Performance, Kind::Switch, "Extra GPU optimizations", 272, "Enables aggressive barrier joining, enhanced target barriers, 256 KiB VRAM buffer placement, and fast legacy-mul shaders (requires Translate + Warm Used)."),
+    button(What::Safe, Scope::Tab(Tab::Performance), "SAFE SETTINGS", [42, 354, 312, 40], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
+    button(What::Defaults, Scope::Tab(Tab::Performance), "RESTORE DEFAULTS", [370, 354, 312, 40], "Everything as it is recommended. The game's place stays."),
     // --- Game & Tools tab ---
     button(What::Browse, Scope::Tab(Tab::Tools), "BROWSE", [572, 106, 110, 40], "Where the game is. Found by itself if this program is in the game's folder."),
     row(What::Prepare, Tab::Tools, Kind::Switch, "Translate and warm before playing", 204, "Does both before every start. Quick when there is nothing new."),
@@ -254,18 +258,6 @@ fn assets() -> &'static Assets {
     })
 }
 
-fn detect_cache_warm() -> bool {
-    let dir = std::env::var_os("VICTORY_CACHE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| home().ok().map(|h| h.join("cache")));
-    dir.is_some_and(|d| {
-        std::fs::read_dir(d)
-            .ok()
-            .is_some_and(|mut entries| entries.next().is_some())
-    })
-}
-
 struct State {
     choices: Choices,
     tab: Tab,
@@ -274,7 +266,8 @@ struct State {
     /// GTA VI white selection bar and the right-hand contextual inspector).
     selected: Option<usize>,
     status: String,
-    cache_warm: bool,
+    cache: CacheHealth,
+    progress: Option<Progress>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -348,25 +341,63 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Stream => &mut c.stream,
         What::Soft => &mut c.soft,
         What::Log => &mut c.log,
+        What::GpuOpt => &mut c.gpu_opt,
         What::Prepare => &mut c.prepare,
         _ => return None,
     })
 }
 
-/// Whether it can be used: some need the upscaler, some nothing running.
-fn usable(what: What, c: &Choices) -> bool {
+/// Whether it can be used: some need the upscaler, some nothing running
+/// (except `Play`, which acts as `CANCEL` while a build/warm progress job runs).
+fn usable(what: What, c: &Choices, has_progress: bool) -> bool {
     match what {
-        What::FsrVersion | What::Framegen => c.fsr != 0,
-        What::FramegenVersion => c.fsr != 0 && c.framegen,
-        What::Play | What::Shaders | What::Warm | What::WarmAll => !BUSY.load(Ordering::Acquire),
+        What::Fsr => !c.series_s,
+        What::FsrVersion | What::Framegen => !c.series_s && c.fsr != 0,
+        What::FramegenVersion => !c.series_s && c.fsr != 0 && c.framegen,
+        What::Play => !BUSY.load(Ordering::Acquire) || has_progress,
+        What::Shaders | What::Warm | What::WarmAll => !BUSY.load(Ordering::Acquire),
         _ => true,
+    }
+}
+
+fn cache_summary(health: CacheHealth) -> (String, u32) {
+    match health {
+        CacheHealth::Checking => ("Checking cache...".into(), SUBTEXT),
+        CacheHealth::Cold => ("Cache empty — run Translate, then Warm Used".into(), AMBER),
+        CacheHealth::NeedsWork(c) => match (!c.shaders_fresh, c.used_missing > 0) {
+            (true, true) => (
+                format!(
+                    "Rebuild needed: shaders stale  \u{00b7}  {} used pipelines to warm",
+                    fmt_num(c.used_missing)
+                ),
+                AMBER,
+            ),
+            (true, false) => ("Shaders out of date for current settings".into(), AMBER),
+            (false, true) => (
+                format!(
+                    "{} of {} used pipelines need warming",
+                    fmt_num(c.used_missing),
+                    fmt_num(c.used_total)
+                ),
+                AMBER,
+            ),
+            (false, false) => ("Up to date".into(), TEAL),
+        },
+        CacheHealth::Warm(c) => {
+            if c.used_total > 0 {
+                (format!("Up to date  \u{00b7}  {} used pipelines warm", fmt_num(c.used_total)), TEAL)
+            } else {
+                (format!("Shaders up to date ({})", fmt_num(c.shaders_count)), TEAL)
+            }
+        }
     }
 }
 
 fn short_profile_summary(c: &Choices) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push(if c.series_s { "SERIES S".into() } else { "SERIES X".into() });
-    if c.fsr == 0 {
+    let fsr_on = c.fsr != 0 && !c.series_s;
+    if !fsr_on {
         parts.push("NATIVE UPSCALER".into());
     } else {
         let ver = if c.fsr4 { "FSR 4" } else { "FSR 3.1" };
@@ -377,7 +408,7 @@ fn short_profile_summary(c: &Choices) -> String {
         };
         parts.push(format!("{ver} {tier}"));
     }
-    if c.framegen && c.fsr != 0 {
+    if c.framegen && fsr_on {
         parts.push(if c.framegen_3 { "FG 3.1".into() } else { "FRAME GEN".into() });
     }
     let (caps, cap_i) = values(What::Cap, c);
@@ -746,19 +777,60 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
 
     let mut meta: Vec<(&str, String, u32)> = Vec::new();
     match wgt.what {
-        What::Fsr | What::FsrVersion | What::Framegen | What::Cap => {
+        What::Fsr | What::FsrVersion | What::Framegen => {
+            if s.choices.series_s {
+                meta.push(("REQUIRES", "Xbox Series X mode".into(), AMBER));
+            } else {
+                meta.push(("IN-GAME SYNC", "Shared with F1 menu".into(), ROSE));
+            }
+        }
+        What::Cap => {
             meta.push(("IN-GAME SYNC", "Shared with F1 menu".into(), ROSE));
         }
         What::FramegenVersion => {
-            meta.push(("REQUIRES", "FSR + Frame generation".into(), SUBTEXT));
+            if s.choices.series_s {
+                meta.push(("REQUIRES", "Xbox Series X mode".into(), AMBER));
+            } else {
+                meta.push(("REQUIRES", "FSR + Frame generation".into(), SUBTEXT));
+            }
         }
-        What::Fast | What::Stream | What::Soft | What::Safe | What::Defaults => {
+        What::Fast | What::Stream | What::Soft | What::GpuOpt | What::Safe | What::Defaults => {
             let mode = if s.choices.safe() { ("SAFE MODE", AMBER) } else { ("FAST MODE", TEAL) };
             meta.push(("RENDERER MODE", mode.0.into(), mode.1));
+            if wgt.what == What::GpuOpt && s.choices.gpu_opt && !matches!(s.cache, CacheHealth::Warm(_)) {
+                meta.push(("CACHE", "Needs Translate + Warm".into(), AMBER));
+            }
         }
         What::Browse | What::Prepare | What::Shaders | What::Warm | What::WarmAll | What::ToolsLogs => {
             let found = Path::new(&s.choices.exe).is_file();
             meta.push(("GAME BINARY", if found { "Located".into() } else { "Not selected".into() }, if found { TEAL } else { AMBER }));
+            match s.cache {
+                CacheHealth::Checking => {
+                    meta.push(("SHADERS", "Checking...".into(), SUBTEXT));
+                }
+                CacheHealth::Cold => {
+                    meta.push(("SHADERS", "Not translated".into(), AMBER));
+                    meta.push(("USED PIPELINES", "None recorded".into(), DIM));
+                }
+                CacheHealth::NeedsWork(c) | CacheHealth::Warm(c) => {
+                    let (sh_lbl, sh_col) = if c.shaders_fresh {
+                        (format!("Up to date ({})", fmt_num(c.shaders_count)), TEAL)
+                    } else if c.shaders_any {
+                        ("Rebuild needed".into(), AMBER)
+                    } else {
+                        ("Not translated".into(), AMBER)
+                    };
+                    meta.push(("SHADERS", sh_lbl, sh_col));
+                    let (pl_lbl, pl_col) = if c.used_total == 0 {
+                        ("None recorded yet".into(), DIM)
+                    } else if c.used_missing > 0 {
+                        (format!("{} to warm / {}", fmt_num(c.used_missing), fmt_num(c.used_total)), AMBER)
+                    } else {
+                        (format!("{} / {} warm", fmt_num(c.used_total), fmt_num(c.used_total)), TEAL)
+                    };
+                    meta.push(("USED PIPELINES", pl_lbl, pl_col));
+                }
+            }
         }
         _ => {}
     }
@@ -803,18 +875,20 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         }
         Tab::Performance => {
             c.text("RENDERER & STREAMING", [42, 74, 640, 22], 13, 700, INK, LINE);
-            c.text("PRESETS", [42, 294, 640, 22], 13, 700, INK, LINE);
-            c.text("LAUNCH OVERRIDES", [42, 394, 640, 22], 13, 700, INK, LINE);
-            c.round_argb([42, 426, 640, 38], 3, 0xff00_0000 | FIELD_RGB);
-            c.stroke_round_argb([42, 426, 640, 38], 3, 1.0, BORDER_CRISP_ARGB);
-            c.text("Semicolon-separated VICTORY_* variables applied over all other settings.", [42, 470, 640, 22], 11, 400, DIM, LINE);
+            c.text("PRESETS", [42, 326, 640, 22], 13, 700, INK, LINE);
+            c.text("LAUNCH OVERRIDES", [42, 412, 640, 22], 13, 700, INK, LINE);
+            c.round_argb([42, 440, 640, 38], 3, 0xff00_0000 | FIELD_RGB);
+            c.stroke_round_argb([42, 440, 640, 38], 3, 1.0, BORDER_CRISP_ARGB);
+            c.text("Semicolon-separated VICTORY_* variables applied over all other settings.", [42, 484, 640, 22], 11, 400, DIM, LINE);
         }
         Tab::Tools => {
             c.text("GAME EXECUTABLE", [42, 74, 640, 22], 13, 700, INK, LINE);
             c.round_argb([42, 106, 518, 40], 3, 0xff00_0000 | FIELD_RGB);
             c.stroke_round_argb([42, 106, 518, 40], 3, 1.0, BORDER_CRISP_ARGB);
             c.text("BEFORE PLAYING", [42, 174, 640, 22], 13, 700, INK, LINE);
-            c.text("SHADERS & PIPELINE CACHE", [42, 272, 640, 22], 13, 700, INK, LINE);
+            c.text("SHADERS & PIPELINE CACHE", [42, 272, 260, 22], 13, 700, INK, LINE);
+            let (summary, scol) = cache_summary(s.cache);
+            c.text(&summary, [306, 272, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
             c.text("DIAGNOSTICS", [42, 376, 640, 22], 13, 700, INK, LINE);
         }
         Tab::Home => return,
@@ -828,11 +902,12 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         .or_else(|| first_inspectable(s.tab));
 
     let mut choices = s.choices.clone();
+    let has_progress = s.progress.is_some();
     for (n, w) in WIDGETS.iter().enumerate() {
         if w.scope != Scope::Tab(s.tab) {
             continue;
         }
-        let on = usable(w.what, &s.choices);
+        let on = usable(w.what, &s.choices, has_progress);
         let highlighted = active_idx == Some(n);
         let hot = on && s.hot == Some(n);
         let [x, y, wide, h] = w.at;
@@ -908,10 +983,15 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
                 c.circle_argb(knob_cx, track[1] + 9, 6, if on { 0xffffffff } else { 0xff8b7ca1 });
             }
             Kind::Button => {
+                let needs_action = on
+                    && ((w.what == What::Shaders && s.cache.needs_shaders())
+                        || (w.what == What::Warm && s.cache.needs_warm()));
                 let (fill, border, fg) = if !on {
                     (0x14ffffff, HAIRLINE_SOFT_ARGB, FAINT)
                 } else if hot {
                     (0xffffffff, 0xffffffff, INK_DARK)
+                } else if needs_action {
+                    (0x2800_0000 | AMBER, 0xaa00_0000 | AMBER, AMBER)
                 } else {
                     (0x1effffff, BORDER_CRISP_ARGB, INK)
                 };
@@ -947,73 +1027,132 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
     };
 
     if let Some((n, area)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::StatusArea) {
-        let hot = s.hot == Some(n);
-        if hot {
-            c.round_argb(area.at, 4, 0x14ffffff);
-        }
-        let row1_y = area.at[1] + 5;
-        c.circle_argb(area.at[0] + 10, row1_y + 11, 4, 0xff00_0000 | dot_col);
-        c.text(state_label, [area.at[0] + 22, row1_y, 122, 22], 12, 700, state_col, LINE);
-
-        // Compact status badges along row 1.
-        let mut cx = area.at[0] + 148;
-        let badges: [(&str, u32, i32); 3] = [
-            if s.cache_warm { ("CACHE WARM", TEAL, 88) } else { ("CACHE COLD", AMBER, 86) },
-            if s.choices.safe() { ("SAFE MODE", AMBER, 80) } else { ("FAST MODE", TEAL, 80) },
-            if s.choices.prepare {
-                ("AUTO-WARM", ROSE, 84)
-            } else if s.choices.log {
-                ("LOGS ON", SUBTEXT, 68)
+        if let Some(p) = &s.progress {
+            // Live embedded progress bar for shader translation & pipeline warming.
+            let x = area.at[0] + 6;
+            let w = area.at[2] - 16;
+            let row1_y = area.at[1] + 2;
+            c.circle_argb(x + 4, row1_y + 10, 4, 0xff00_0000 | ROSE_BRIGHT);
+            let heading = if p.steps > 1 {
+                format!("STEP {}/{}  \u{00b7}  {}", p.step, p.steps, p.title.to_ascii_uppercase())
             } else {
-                ("LOGS OFF", FAINT, 72)
-            },
-        ];
-        for (label, col, bw) in badges {
-            let chip = [cx, row1_y + 1, bw, 20];
-            c.round_argb(chip, 3, 0x2200_0000 | col);
-            c.stroke_round_argb(chip, 3, 1.0, 0x5500_0000 | col);
-            c.text(label, chip, 10, 700, col, LINE | DT_CENTER);
-            cx += bw + 8;
-        }
-
-        // Row 2: hover help, active job / post-run message, or live system status telemetry.
-        let has_live_msg = !s.status.is_empty()
-            && s.status != "Ready."
-            && !s.status.starts_with("Choose the game");
-        let hovered_help = s
-            .hot
-            .map(|idx| &WIDGETS[idx])
-            .filter(|w| w.what != What::StatusArea && (w.scope == Scope::Global || s.tab == Tab::Home))
-            .map(|w| w.help);
-
-        let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
-            (help.to_owned(), DIM)
-        } else if busy {
-            (s.status.clone(), ROSE)
-        } else if is_error {
-            (s.status.clone(), AMBER)
-        } else if has_live_msg {
-            (s.status.clone(), TEAL)
-        } else if !exe_ok {
-            (format!("Click here to locate {TITLE} and enable launch."), AMBER)
-        } else {
-            let overrides = extra(&s.choices.extra).len();
-            let mut parts = vec!["FidelityFX 2.4.0 bundled".to_owned(), "In-game F1 sync active".to_owned()];
-            if overrides > 0 {
-                parts.push(format!("{overrides} override{}", if overrides == 1 { "" } else { "s" }));
+                p.title.to_ascii_uppercase()
+            };
+            c.text(&heading, [x + 16, row1_y, w - 116, 20], 12, 700, INK, LINE);
+            let pct_text = if p.total > 0 {
+                format!("{}%", (p.done.min(p.total) * 100) / p.total)
             } else {
-                parts.push("Game binary verified".to_owned());
+                "WORKING".to_owned()
+            };
+            let pct_col = if p.total > 0 && p.done >= p.total { TEAL } else { ROSE_BRIGHT };
+            c.text(&pct_text, [x + w - 96, row1_y, 96, 20], 12, 700, pct_col, LINE | DT_RIGHT);
+
+            let bar = [x, area.at[1] + 27, w, 10];
+            c.round_argb(bar, 5, 0x24ffffff);
+            c.stroke_round_argb(bar, 5, 1.0, 0x40ffffff);
+            let fill_w = if p.total > 0 {
+                let ratio = p.done.min(p.total) as f64 / p.total as f64;
+                ((w as f64) * ratio).round() as i32
+            } else {
+                (w / 4).max(40)
+            };
+            if fill_w > 0 {
+                let fill = [bar[0], bar[1], fill_w.clamp(10, w), bar[3]];
+                if p.total > 0 && p.done >= p.total {
+                    c.round_argb(fill, 5, 0xff00_0000 | TEAL);
+                } else {
+                    c.gradient_h_argb(fill, 5, 0xff00_0000 | ROSE_BRIGHT, 0xff00_0000 | ORANGE);
+                }
             }
-            (parts.join("  \u{00b7}  "), SUBTEXT)
-        };
-        c.text(&detail, [area.at[0] + 6, area.at[1] + 34, area.at[2] - 12, 22], 12, 400, detail_col, LINE);
+            c.text(&p.detail, [x, area.at[1] + 42, w, 20], 12, 400, SUBTEXT, LINE);
+        } else {
+            let hot = s.hot == Some(n);
+            if hot {
+                c.round_argb(area.at, 4, 0x14ffffff);
+            }
+            let row1_y = area.at[1] + 5;
+            c.circle_argb(area.at[0] + 10, row1_y + 11, 4, 0xff00_0000 | dot_col);
+            c.text(state_label, [area.at[0] + 22, row1_y, 122, 22], 12, 700, state_col, LINE);
+
+            // Compact status badges along row 1.
+            let mut cx = area.at[0] + 148;
+            let cache_badge = match s.cache {
+                CacheHealth::Checking => ("CHECKING...", SUBTEXT, 86),
+                CacheHealth::Cold => ("CACHE COLD", AMBER, 86),
+                CacheHealth::NeedsWork(_) => ("REBUILD CACHE", AMBER, 104),
+                CacheHealth::Warm(_) => ("CACHE WARM", TEAL, 88),
+            };
+            let badges: [(&str, u32, i32); 3] = [
+                cache_badge,
+                if s.choices.safe() { ("SAFE MODE", AMBER, 80) } else { ("FAST MODE", TEAL, 80) },
+                if s.choices.prepare {
+                    ("AUTO-WARM", ROSE, 84)
+                } else if s.choices.log {
+                    ("LOGS ON", SUBTEXT, 68)
+                } else {
+                    ("LOGS OFF", FAINT, 72)
+                },
+            ];
+            for (label, col, bw) in badges {
+                let chip = [cx, row1_y + 1, bw, 20];
+                c.round_argb(chip, 3, 0x2200_0000 | col);
+                c.stroke_round_argb(chip, 3, 1.0, 0x5500_0000 | col);
+                c.text(label, chip, 10, 700, col, LINE | DT_CENTER);
+                cx += bw + 8;
+            }
+
+            // Row 2: hover help, active job / post-run message, cache alert, or live telemetry.
+            let has_live_msg = !s.status.is_empty()
+                && s.status != "Ready."
+                && !s.status.starts_with("Choose the game");
+            let hovered_help = s
+                .hot
+                .map(|idx| &WIDGETS[idx])
+                .filter(|w| w.what != What::StatusArea && (w.scope == Scope::Global || s.tab == Tab::Home))
+                .map(|w| w.help);
+
+            let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
+                (help.to_owned(), DIM)
+            } else if busy {
+                (s.status.clone(), ROSE)
+            } else if is_error {
+                (s.status.clone(), AMBER)
+            } else if has_live_msg {
+                (s.status.clone(), TEAL)
+            } else if !exe_ok {
+                (format!("Click here to locate {TITLE} and enable launch."), AMBER)
+            } else if matches!(s.cache, CacheHealth::Cold | CacheHealth::NeedsWork(_)) {
+                let (msg, col) = cache_summary(s.cache);
+                (format!("{msg}  \u{00b7}  Click here to open Game & Tools"), col)
+            } else {
+                let overrides = extra(&s.choices.extra).len();
+                let mut parts = vec!["FidelityFX 2.4.0 bundled".to_owned(), "In-game F1 sync active".to_owned()];
+                if overrides > 0 {
+                    parts.push(format!("{overrides} override{}", if overrides == 1 { "" } else { "s" }));
+                } else {
+                    parts.push("Game binary verified".to_owned());
+                }
+                (parts.join("  \u{00b7}  "), SUBTEXT)
+            };
+            c.text(&detail, [area.at[0] + 6, area.at[1] + 34, area.at[2] - 12, 22], 12, 400, detail_col, LINE);
+        }
     }
 
-    // Far-right hero PLAY button.
+    // Far-right hero PLAY button (or CANCEL while a build/warm job runs).
     if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::Play) {
-        let on = usable(w.what, &s.choices);
+        let has_progress = s.progress.is_some();
+        let on = usable(w.what, &s.choices, has_progress);
         let hot = on && s.hot == Some(n);
-        if on {
+        if has_progress {
+            let (fill, border, fg) = if hot {
+                (0xff00_0000 | CLOSE_HOT, 0xffffffff, INK)
+            } else {
+                (0x3000_0000 | CLOSE_HOT, 0xcc00_0000 | ROSE_BRIGHT, ROSE_BRIGHT)
+            };
+            c.round_argb(w.at, 4, fill);
+            c.stroke_round_argb(w.at, 4, 1.0, border);
+            c.text("CANCEL", w.at, 17, 700, fg, LINE | DT_CENTER);
+        } else if on {
             let (l, r) = if hot { (ROSE_HOT, ORANGE_HOT) } else { (ROSE_BRIGHT, ORANGE) };
             c.gradient_h_argb(w.at, 4, 0xff00_0000 | l, 0xff00_0000 | r);
             c.stroke_round_argb(w.at, 4, 1.0, if hot { 0x90ffffff } else { 0x44ffffff });
@@ -1100,6 +1239,7 @@ fn sync_edits(window: HWND, tab: Tab) {
 }
 
 fn switch_tab(window: HWND, tab: Tab) {
+    let leaving_perf = with(|s| s.tab == Tab::Performance && tab != Tab::Performance).unwrap_or(false);
     let changed = with(|s| {
         if s.tab == tab {
             return false;
@@ -1111,6 +1251,21 @@ fn switch_tab(window: HWND, tab: Tab) {
     })
     .unwrap_or(false);
     if changed {
+        if leaving_perf {
+            let typed = text(window, EXTRA).trim().to_owned();
+            let extra_changed = with(|s| {
+                if s.choices.extra != typed {
+                    s.choices.extra = typed;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if extra_changed {
+                refresh_cache(window);
+            }
+        }
         sync_edits(window, tab);
         // SAFETY: return focus to main window so Q/E/Enter/Esc keep working cleanly.
         unsafe { SetFocus(window) };
@@ -1133,6 +1288,22 @@ fn set_text(window: HWND, id: i32, text: &str) {
 pub(super) fn status(window: HWND, text: &str) {
     with(|s| s.status = text.to_owned());
     again(window);
+}
+
+pub(super) fn progress(window: HWND, p: Option<Progress>) {
+    with(|s| s.progress = p);
+    again(window);
+}
+
+pub(super) fn cache_updated(window: HWND, health: CacheHealth) {
+    with(|s| s.cache = health);
+    again(window);
+}
+
+fn refresh_cache(window: HWND) {
+    with(|s| s.cache = CacheHealth::Checking);
+    again(window);
+    probe_cache(window, chosen(window));
 }
 
 pub(super) fn say(window: HWND, text: &str) {
@@ -1206,7 +1377,7 @@ fn under(tab: Tab, x: i32, y: i32) -> Option<usize> {
 
 fn pressed(window: HWND, n: usize, x: i32, back: bool) {
     let w = &WIDGETS[n];
-    if !with(|s| usable(w.what, &s.choices)).unwrap_or(false) {
+    if !with(|s| usable(w.what, &s.choices, s.progress.is_some())).unwrap_or(false) {
         return;
     }
     match w.kind {
@@ -1241,6 +1412,9 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
             return;
         }
         Kind::BottomLink => {
+            if with(|s| s.progress.is_some()).unwrap_or(false) {
+                return;
+            }
             let missing = with(|s| !Path::new(&s.choices.exe).is_file()).unwrap_or(false);
             if missing {
                 browse(window);
@@ -1267,6 +1441,9 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
                     *b = !*b;
                 }
             });
+            if matches!(w.what, What::Fast | What::GpuOpt) {
+                refresh_cache(window);
+            }
         }
         Kind::Button => act(window, w.what),
     }
@@ -1278,13 +1455,16 @@ fn act(window: HWND, what: What) {
         What::Browse => return browse(window),
         What::Defaults => {
             let exe = chosen(window).exe;
-            return show(window, Choices { exe, ..Choices::default() });
+            show(window, Choices { exe, ..Choices::default() });
+            refresh_cache(window);
+            return;
         }
         What::Safe => {
             with(|s| {
                 let c = &mut s.choices;
-                (c.fast, c.stream, c.soft) = (false, false, false);
+                (c.fast, c.stream, c.soft, c.gpu_opt) = (false, false, false, false);
             });
+            refresh_cache(window);
             return;
         }
         What::ToolsLogs => {
@@ -1297,6 +1477,11 @@ fn act(window: HWND, what: What) {
         What::Shaders => vec![Job::Shaders],
         What::Warm => vec![Job::Warm],
         What::WarmAll => vec![Job::WarmAll],
+        What::Play if with(|s| s.progress.is_some()).unwrap_or(false) => {
+            cancel();
+            status(window, "Cancelling...");
+            return;
+        }
         What::Play if with(|s| s.choices.prepare).unwrap_or(false) => vec![Job::Shaders, Job::Warm, Job::Play],
         What::Play => vec![Job::Play],
         _ => return,
@@ -1387,7 +1572,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 ScreenToClient(window, &mut at);
                 let dpi = DPI.load(Ordering::Relaxed) as i32;
                 let (cx, cy) = (at.x * 96 / dpi, at.y * 96 / dpi);
-                with(|s| under(s.tab, cx, cy).is_some_and(|n| usable(WIDGETS[n].what, &s.choices))).unwrap_or(false)
+                with(|s| {
+                    under(s.tab, cx, cy).is_some_and(|n| {
+                        let w = &WIDGETS[n];
+                        if w.what == What::StatusArea && s.progress.is_some() {
+                            return false;
+                        }
+                        usable(w.what, &s.choices, s.progress.is_some())
+                    })
+                })
+                .unwrap_or(false)
             };
             // SAFETY: a standard system cursor.
             unsafe { SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW })) };
@@ -1413,7 +1607,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         WM_KEYDOWN if w == usize::from(VK_RETURN) => {
-            if with(|s| usable(What::Play, &s.choices)).unwrap_or(false) {
+            if !BUSY.load(Ordering::Acquire) {
                 act(window, What::Play);
             }
             0
@@ -1436,9 +1630,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         }
         DONE => {
             let (code, play) = (w as u32, l == Job::Play as LPARAM);
-            let warm = detect_cache_warm();
-            with(|s| s.cache_warm = warm);
             show(window, kept());
+            refresh_cache(window);
             // SAFETY: our window.
             unsafe {
                 ShowWindow(window, SW_SHOW);
@@ -1446,6 +1639,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             match code {
                 0 => status(window, if play { "The game has ended." } else { "Done." }),
+                CANCELLED_CODE => status(window, "Cancelled."),
                 u32::MAX => status(window, "Not started."),
                 _ => status(window, &format!("Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log.")),
             }
@@ -1453,7 +1647,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         }
         WM_CLOSE => {
             if BUSY.load(Ordering::Acquire) {
-                say(window, "Wait until what is running has ended (or close its window).");
+                let msg = if with(|s| s.progress.is_some()).unwrap_or(false) {
+                    "A shader or pipeline build is running. Click CANCEL first, or wait for it to finish."
+                } else {
+                    "Wait until what is running has ended (or close its window)."
+                };
+                say(window, msg);
                 return 0;
             }
             let _ = keep(&chosen(window));
@@ -1475,7 +1674,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 fn edits(window: HWND) {
     for (id, [x, y, w, h], size, hint) in [
         (EXE, [54, 117, 494, 18], 14, "game_scarlett_master.exe"),
-        (EXTRA, [54, 436, 616, 18], 13, "VICTORY_NAME=value; VICTORY_OTHER=value"),
+        (EXTRA, [54, 450, 616, 18], 13, "VICTORY_NAME=value; VICTORY_OTHER=value"),
     ] {
         // SAFETY: a control in our window, with a font for the process's life.
         unsafe {
@@ -1524,7 +1723,8 @@ pub(super) fn run() -> Result<()> {
         hot: None,
         selected: None,
         status: ready.to_owned(),
-        cache_warm: detect_cache_warm(),
+        cache: CacheHealth::Checking,
+        progress: None,
     });
     let class = wide("ReVIctoryLauncher");
     // SAFETY: a window class and frameless launcher window; messages are handled on this thread.
@@ -1554,6 +1754,7 @@ pub(super) fn run() -> Result<()> {
         edits(window);
         sync_edits(window, Tab::Home);
         show(window, first);
+        refresh_cache(window);
         ShowWindow(window, SW_SHOW);
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
@@ -1644,7 +1845,16 @@ mod tests {
                 hot: None,
                 selected: first_inspectable(tab),
                 status: "Ready.".into(),
-                cache_warm: true,
+                cache: CacheHealth::Warm(crate::launcher::CacheCounts {
+                    shaders_fresh: true,
+                    shaders_any: true,
+                    shaders_count: 15_000,
+                    used_total: 2_100,
+                    used_missing: 0,
+                    known_total: 84_000,
+                    known_missing: 81_900,
+                }),
+                progress: None,
             };
             // SAFETY: render into a 32-bit DIB section via our exact `draw()` path.
             unsafe {
@@ -1684,6 +1894,78 @@ mod tests {
                     let _ = std::fs::write(dir.join(name), raw);
                 }
 
+                SelectObject(dc, old);
+                DeleteObject(dib);
+                DeleteDC(dc);
+                ReleaseDC(null_mut(), screen);
+            }
+        }
+
+        // Also exercise the stale-cache alert and live progress bar + CANCEL button paths.
+        for extra_state in [
+            State {
+                choices: sample.clone(),
+                tab: Tab::Tools,
+                hot: None,
+                selected: first_inspectable(Tab::Tools),
+                status: "Ready.".into(),
+                cache: CacheHealth::NeedsWork(crate::launcher::CacheCounts {
+                    shaders_fresh: false,
+                    shaders_any: true,
+                    shaders_count: 0,
+                    used_total: 2_100,
+                    used_missing: 1_842,
+                    known_total: 84_000,
+                    known_missing: 84_000,
+                }),
+                progress: None,
+            },
+            State {
+                choices: sample,
+                tab: Tab::Home,
+                hot: None,
+                selected: None,
+                status: "Warming the pipelines you have used ...".into(),
+                cache: CacheHealth::Checking,
+                progress: Some(Progress {
+                    step: 2,
+                    steps: 2,
+                    title: "Warming the pipelines you have used".into(),
+                    done: 1_280,
+                    total: 2_000,
+                    detail: "1,280 / 2,000  \u{00b7}  420 cached, 860 compiled  \u{00b7}  14s".into(),
+                }),
+            },
+        ] {
+            // SAFETY: headless 32-bit DIB render of the extra UI states.
+            unsafe {
+                let screen = GetDC(null_mut());
+                let dc = CreateCompatibleDC(screen);
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: WIDTH,
+                        biHeight: -HEIGHT,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits: *mut c_void = null_mut();
+                let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                assert!(!dib.is_null() && !bits.is_null());
+                let old = SelectObject(dc, dib);
+                SetBkMode(dc, TRANSPARENT as i32);
+                let mut graphics = null_mut();
+                assert_eq!(GdipCreateFromHDC(dc, &mut graphics), Ok);
+                GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+                GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+                let canvas = Canvas { graphics, dc };
+                draw(&canvas, &extra_state);
+                GdipDeleteGraphics(graphics);
+                GdiFlush();
                 SelectObject(dc, old);
                 DeleteObject(dib);
                 DeleteDC(dc);

@@ -33,7 +33,7 @@ const FAST: Set = &[
     ("VICTORY_PORT_JOURNAL", "1"),
     ("VICTORY_PORT_DESCRIPTORS", "1"),
     ("VICTORY_PORT_CONSTANTS", "1"),
-    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
+    ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
     ("VICTORY_UP_QUEUE", "1"),
     ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),
@@ -54,6 +54,13 @@ const FAST: Set = &[
     ("VICTORY_TITLE_POLL_MID", "1"),
     ("VICTORY_SEND_STAGE", "1"),
     ("VICTORY_TITLE_SUBMIT_MERGE", "1"),
+];
+const GPU_OPT: Set = &[
+    ("VICTORY_JOIN_BARRIERS_MORE", "1"),
+    ("VICTORY_JOIN_CLAMP_BARRIERS", "1"),
+    ("VICTORY_TARGET_BARRIERS", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
+    ("VICTORY_LEGACY_MUL", "data"),
 ];
 const FAST_SOFT: Set =
     &[("VICTORY_INDIRECT_BATCH_WIDE", "1"), ("VICTORY_CLAMP_SCAN", "1"), ("VICTORY_JOIN_SEND", "1")];
@@ -85,6 +92,7 @@ pub(super) struct Choices {
     pub fast: bool,
     pub stream: bool,
     pub soft: bool,
+    pub gpu_opt: bool,
     pub log: bool,
     /// Shaders translated and used pipelines warmed before each start.
     pub prepare: bool,
@@ -116,6 +124,7 @@ impl Default for Choices {
             fast: true,
             stream: true,
             soft: true,
+            gpu_opt: false,
             log: true,
             prepare: false,
             extra: String::new(),
@@ -156,6 +165,7 @@ impl Choices {
         c.fast = on("fast", c.fast);
         c.stream = on("stream", c.stream);
         c.soft = on("soft", c.soft);
+        c.gpu_opt = on("gpu_opt", c.gpu_opt);
         c.log = on("log", c.log);
         c.prepare = on("prepare", c.prepare);
         if let Some(profile) = menu.get("fsr_profile") {
@@ -181,6 +191,7 @@ impl Choices {
             ("fast", bit(self.fast)),
             ("stream", bit(self.stream)),
             ("soft", bit(self.soft)),
+            ("gpu_opt", bit(self.gpu_opt)),
             ("log", bit(self.log)),
             ("prepare", bit(self.prepare)),
             ("extra", self.extra.as_str()),
@@ -221,18 +232,25 @@ impl Choices {
         if self.soft {
             put(SOFT);
         }
-        if self.framegen && self.fsr != 0 {
+        if self.gpu_opt {
+            put(GPU_OPT);
+        }
+        let fsr_on = self.fsr != 0 && !self.series_s;
+        if self.framegen && fsr_on {
             put(FRAMEGEN);
+        }
+        if self.gpu_opt {
+            out.remove("VICTORY_CARD_BUFFERS_MIN_MB");
         }
         let mut set = |k: &str, v: &str| out.insert(k.to_owned(), v.to_owned());
         if diagnostics {
             set(DRED, if self.fast { "faults" } else { "light" });
         }
         // (Named always, so what the menu saved for a next start does not
-        // go before what is chosen here.)
-        set("VICTORY_FSR_4K", if self.fsr == 0 { "0" } else { PROFILES[self.fsr].0 });
+        // go before what is chosen here. FSR 4K is Series X only.)
+        set("VICTORY_FSR_4K", if fsr_on { PROFILES[self.fsr].0 } else { "0" });
         set("VICTORY_FSR_VERSION", if self.fsr4 { "4" } else { "3" });
-        if !(self.framegen && self.fsr != 0) {
+        if !(self.framegen && fsr_on) {
             set("VICTORY_FSR_FRAMEGEN", "0");
         }
         if self.framegen_3 {
@@ -244,7 +262,7 @@ impl Choices {
     }
 
     pub(super) fn safe(&self) -> bool {
-        !self.fast && !self.stream && !self.soft
+        !self.fast && !self.stream && !self.soft && !self.gpu_opt
     }
 }
 
@@ -280,7 +298,7 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
-            BASE, SAFE, NOT_SAFE, RAY_TRACING, BORDERLESS, FRAMEGEN, FAST, FAST_SOFT, CBV, STREAM, SOFT, MEMORY,
+            BASE, SAFE, NOT_SAFE, RAY_TRACING, BORDERLESS, FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, CBV, STREAM, SOFT, MEMORY,
         ]
         .iter()
         .flat_map(|set| set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())))
@@ -305,6 +323,7 @@ mod tests {
             fast: false,
             stream: false,
             soft: false,
+            gpu_opt: true,
             log: false,
             prepare: true,
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
@@ -323,7 +342,24 @@ mod tests {
         assert_eq!(s["VICTORY_FSR_VERSION"], "4");
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_JOIN_SEND"], "1");
+        assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_MB"], "1");
+        assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_KB"));
+        assert!(!s.contains_key("VICTORY_LEGACY_MUL"));
+        assert!(!s.contains_key("VICTORY_TARGET_BARRIERS"));
+        assert!(!s.contains_key("VICTORY_JOIN_BARRIERS_MORE"));
+        assert!(!s.contains_key("VICTORY_JOIN_CLAMP_BARRIERS"));
         assert!(!s.contains_key(DRED));
+        // Extra GPU optimizations toggle replaces MIN_MB with MIN_KB=256 and sets the extra switches.
+        let opt = Choices { gpu_opt: true, ..Choices::default() }.settings(false);
+        assert_eq!(opt["VICTORY_JOIN_BARRIERS_MORE"], "1");
+        assert_eq!(opt["VICTORY_JOIN_CLAMP_BARRIERS"], "1");
+        assert_eq!(opt["VICTORY_TARGET_BARRIERS"], "1");
+        assert_eq!(opt["VICTORY_CARD_BUFFERS_MIN_KB"], "256");
+        assert_eq!(opt["VICTORY_LEGACY_MUL"], "data");
+        assert!(!opt.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
+        // Series S mode forces FSR 4K and frame generation off (FSR 4K is Series X only).
+        let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
+        assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));
         // Frame generation needs the upscaler.
         let s = Choices { framegen: true, ..Choices::default() }.settings(true);
         assert_eq!((s["VICTORY_FSR_4K"].as_str(), s["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));

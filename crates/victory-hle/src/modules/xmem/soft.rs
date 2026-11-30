@@ -819,6 +819,7 @@ fn hooks() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         victory_gpu::use_soft_pages(victory_gpu::SoftHooks { read_write, fault });
+        victory_gpu::use_soft_pages_batch(read_write_run);
     });
 }
 
@@ -1685,12 +1686,134 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
             None => return false,
         },
     }
-    // (For the line: what our GPU side reads there is all zeros.)
-    // SAFETY: the caller's `len` bytes, filled just now.
-    if !write && unsafe { std::slice::from_raw_parts(host.cast_const(), len) }.iter().all(|&b| b == 0) {
-        count(13, 1);
-    }
     true
+}
+
+/// Batched version of [`read_write`] over a contiguous run of soft pages
+/// `[title, title + len)`: acquires [`TABLE`] once, walks pages sequentially
+/// with a B-tree range cursor, deduplicates `Arc<Section>` clones, coalesces
+/// physically contiguous copies/zeros, and runs the copies after releasing
+/// [`TABLE`]. Returns the leading byte count handled before any missing page.
+fn read_write_run(title: usize, host: *mut u8, len: usize, write: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let end = match title.checked_add(len) {
+        Some(e) => e,
+        None => return 0,
+    };
+    let first_page = title - title % PAGE;
+    let last_page = (end - 1) - (end - 1) % PAGE;
+    if first_page == last_page {
+        return if read_write(title, host, len, write) { len } else { 0 };
+    }
+
+    enum Op {
+        Zero { dst_off: usize, bytes: usize },
+        Copy { src: usize, dst_off: usize, bytes: usize },
+        MapFallback { slice: Slice, within: usize, dst_off: usize, bytes: usize },
+    }
+
+    let on_wine = super::on_wine();
+    let mut sections: Vec<std::sync::Arc<super::Section>> = Vec::new();
+    let mut ops: Vec<Op> = Vec::new();
+    let mut zero_pages = 0u64;
+    let mut handled = 0usize;
+
+    {
+        let table = table();
+        let mut expected_page = first_page;
+        for (&page, entry) in table.range(first_page..=last_page) {
+            if page != expected_page {
+                break;
+            }
+            let cur_addr = title + handled;
+            let within = cur_addr - page;
+            let bytes = (page + PAGE).min(end) - cur_addr;
+            let slice = &entry.slice;
+            let committed = on_wine
+                || slice.section.committed[slice.index / 64].load(Ordering::Acquire)
+                    >> (slice.index % 64)
+                    & 1
+                    != 0;
+            if !write && !committed {
+                zero_pages += 1;
+                match ops.last_mut() {
+                    Some(Op::Zero { dst_off, bytes: prev }) if *dst_off + *prev == handled => {
+                        *prev += bytes;
+                    }
+                    _ => ops.push(Op::Zero { dst_off: handled, bytes }),
+                }
+            } else if let Some(at) = slice.section.window(slice.index, 1) {
+                if !sections
+                    .last()
+                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, &slice.section))
+                {
+                    sections.push(slice.section.clone());
+                }
+                let src = at + within;
+                match ops.last_mut() {
+                    Some(Op::Copy { src: psrc, dst_off, bytes: prev })
+                        if *psrc + *prev == src && *dst_off + *prev == handled =>
+                    {
+                        *prev += bytes;
+                    }
+                    _ => ops.push(Op::Copy { src, dst_off: handled, bytes }),
+                }
+            } else {
+                ops.push(Op::MapFallback {
+                    slice: slice.clone(),
+                    within,
+                    dst_off: handled,
+                    bytes,
+                });
+            }
+            handled += bytes;
+            expected_page = match expected_page.checked_add(PAGE) {
+                Some(p) => p,
+                None => break,
+            };
+        }
+    }
+
+    if zero_pages > 0 {
+        count(12, zero_pages);
+    }
+
+    for op in ops {
+        match op {
+            Op::Zero { dst_off, bytes } => {
+                // SAFETY: `dst_off + bytes <= len`; caller guarantees `host` is writable.
+                unsafe { host.add(dst_off).write_bytes(0, bytes) };
+            }
+            Op::Copy { src, dst_off, bytes } => {
+                // SAFETY: `sections` keeps each section's permanent window alive for the copy.
+                unsafe {
+                    if write {
+                        std::ptr::copy_nonoverlapping(host.add(dst_off), src as *mut u8, bytes);
+                    } else {
+                        std::ptr::copy_nonoverlapping(src as *const u8, host.add(dst_off), bytes);
+                    }
+                }
+            }
+            Op::MapFallback { slice, within, dst_off, bytes } => {
+                let Some(mut view) = super::View::map(&slice, 1) else {
+                    return dst_off;
+                };
+                // SAFETY: `view` is a live single-page mapping; `within + bytes <= PAGE`.
+                unsafe {
+                    let at = view.bytes().as_mut_ptr().add(within);
+                    if write {
+                        std::ptr::copy_nonoverlapping(host.add(dst_off), at, bytes);
+                    } else {
+                        std::ptr::copy_nonoverlapping(at, host.add(dst_off), bytes);
+                    }
+                }
+            }
+        }
+    }
+    drop(sections);
+    handled
 }
 
 /// For the copier's line: what the table did since the last one.

@@ -1169,7 +1169,8 @@ pub fn ambient(cmds: Vec<Cmd>, edit: AmbientEdit) -> (Vec<Cmd>, u32) {
         let passes = if same {
             vec![(keep, [8, 9, 1]), (mean, [1, 1, 1])]
         } else {
-            let mut passes = vec![(place, [8, 9, 1]), (gather, [20, 45, 1]), (tally, [20, 45, 1]), (typical, [1, 1, 1])];
+            let pts = crate::ambient::POINTS_GROUPS;
+            let mut passes = vec![(place, [8, 9, 1]), (gather, pts), (tally, pts), (typical, [1, 1, 1])];
             if edit.level != Some(0.0) {
                 passes.push((raise_pass, raise));
             }
@@ -1260,7 +1261,7 @@ pub fn reflect(
             view(6, REFLECT_SKIES),
             Cmd::Table { graphics: false, param: 7, heap, slot: probe },
             Cmd::Pipeline { pso: REFLECT_SKY },
-            Cmd::Dispatch { groups: [20, 45, 1] },
+            Cmd::Dispatch { groups: crate::ambient::POINTS_GROUPS },
             wait(),
             Cmd::Pipeline { pso: REFLECT_MIRROR },
             Cmd::Dispatch { groups: [w.div_ceil(8), h.div_ceil(8), 1] },
@@ -1357,7 +1358,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(dispatched, [[8, 9, 1], [20, 45, 1], [20, 45, 1], [1, 1, 1], [8, 4, 1]]);
+        assert_eq!(dispatched, [[8, 9, 1], crate::ambient::POINTS_GROUPS, crate::ambient::POINTS_GROUPS, [1, 1, 1], [8, 4, 1]]);
         assert!(out.contains(&pso(AMBIENT_PASSES[6])) && !out[..10].contains(&pso(8)));
         let next = out.iter().position(|c| *c == pso(77)).unwrap();
         assert_eq!(&out[next + 1..], &cmds[cmds.len() - 8..]);

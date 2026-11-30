@@ -576,14 +576,11 @@ fn record_clamp_as(
         uav_barrier(),
         transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
     ];
-    let second = [
-        uav_barrier(),
-        transition(
-            dst,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        ),
-    ];
+    let after = transition(
+        dst,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    );
     let skip = usize::from(!waits);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
@@ -598,7 +595,10 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        // Only `dst` is read before the next clamp pass (which starts with a UAV
+        // barrier for `budget`): transitioning `dst` to `INDIRECT_ARGUMENT`
+        // suffices without a trailing global UAV drain.
+        l.ResourceBarrier(&[after]);
     }
     true
 }
@@ -657,11 +657,16 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    // SAFETY: the list is open and the barriers' resources live (the
-    // scratch buffer is the list's).
-    let held = |b: &[D3D12_RESOURCE_BARRIER]| unsafe { list.list.barriers(b) };
-    let held: Option<&dyn Fn(&[D3D12_RESOURCE_BARRIER])> = if batch::join_barriers() { Some(&held) } else { None };
-    batch::record(c, shape, &list.list, held, (&dst, before), budget, &sources[..shape.sources], jobs);
+    batch::record_rec(
+        c,
+        shape,
+        &list.list,
+        batch::join_barriers(),
+        (&dst, before),
+        budget,
+        &sources[..shape.sources],
+        jobs,
+    );
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::with_jobs(at, base, &ids[..shape.sources], shape.jobs) }, dst))

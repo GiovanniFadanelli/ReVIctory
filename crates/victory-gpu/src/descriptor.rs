@@ -1972,29 +1972,29 @@ fn publish_generation(i: u32, generation: u32) {
 
 /// Views a thread looked up, by record words, a slot for each hash of them
 /// (one replaces another of the same hash).
-const KEPT_VIEWS: usize = 1024;
+const KEPT_VIEWS: usize = 4096;
 /// Shapes of placed views a thread looked up, by number, likewise.
-const KEPT_SHAPES: usize = 256;
+const KEPT_SHAPES: usize = 1024;
 
 thread_local! {
     static KEPT: std::cell::RefCell<(Vec<Option<(u64, View)>>, Vec<Option<(usize, Shape)>>)> =
         std::cell::RefCell::new((vec![None; KEPT_VIEWS], vec![None; KEPT_SHAPES]));
 }
 
-fn kept_slot(key: u64, slots: usize) -> usize {
-    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize % slots
+#[inline]
+fn kept_slot<const SLOTS: usize>(key: u64) -> usize {
+    debug_assert!(SLOTS.is_power_of_two());
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (SLOTS - 1)
 }
 
-/// The view this thread kept under `key`, if `current` (asked first) says
-/// its entry still has the record's generation.
+/// The view this thread kept under `key`, if `current` says its entry still
+/// has the record's generation. Checks the thread-local slot first so cache
+/// misses avoid two cross-cacheline atomic loads in `generation_of`.
 fn kept_view(key: u64, current: impl FnOnce() -> bool) -> Option<View> {
-    if !current() {
-        return None;
-    }
     KEPT.try_with(|kept| {
         let kept = kept.try_borrow().ok()?;
-        match &kept.0[kept_slot(key, KEPT_VIEWS)] {
-            Some((k, view)) if *k == key => Some(view.clone()),
+        match &kept.0[kept_slot::<KEPT_VIEWS>(key)] {
+            Some((k, view)) if *k == key && current() => Some(view.clone()),
             _ => None,
         }
     })
@@ -2005,7 +2005,7 @@ fn kept_view(key: u64, current: impl FnOnce() -> bool) -> Option<View> {
 fn keep_view(key: u64, view: &View) {
     let _ = KEPT.try_with(|kept| {
         if let Ok(mut kept) = kept.try_borrow_mut() {
-            kept.0[kept_slot(key, KEPT_VIEWS)] = Some((key, view.clone()));
+            kept.0[kept_slot::<KEPT_VIEWS>(key)] = Some((key, view.clone()));
         }
     });
 }
@@ -2013,7 +2013,7 @@ fn keep_view(key: u64, view: &View) {
 fn kept_shape(n: usize) -> Option<Shape> {
     KEPT.try_with(|kept| {
         let kept = kept.try_borrow().ok()?;
-        match kept.1[kept_slot(n as u64, KEPT_SHAPES)] {
+        match kept.1[kept_slot::<KEPT_SHAPES>(n as u64)] {
             Some((k, shape)) if k == n => Some(shape),
             _ => None,
         }
@@ -2025,7 +2025,7 @@ fn kept_shape(n: usize) -> Option<Shape> {
 fn keep_shape(n: usize, shape: Shape) {
     let _ = KEPT.try_with(|kept| {
         if let Ok(mut kept) = kept.try_borrow_mut() {
-            kept.1[kept_slot(n as u64, KEPT_SHAPES)] = Some((n, shape));
+            kept.1[kept_slot::<KEPT_SHAPES>(n as u64)] = Some((n, shape));
         }
     });
 }

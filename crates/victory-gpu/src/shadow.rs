@@ -1757,10 +1757,46 @@ pub(crate) fn wide_back() -> bool {
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
+/// Atomic completion latch for a [`wide_spawn`] batch: workers decrement `rem`
+/// lock-free and only acquire `lock` to signal `done` on the final job.
+struct Latch {
+    rem: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl Latch {
+    fn new(count: usize) -> Self {
+        Self {
+            rem: std::sync::atomic::AtomicUsize::new(count),
+            lock: Mutex::new(()),
+            done: std::sync::Condvar::new(),
+        }
+    }
+
+    fn complete(&self) {
+        if self.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        spin(|| self.rem.load(Ordering::Acquire) == 0);
+        if self.rem.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.rem.load(Ordering::Acquire) > 0 {
+            g = self.done.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    jobs: Mutex<std::collections::VecDeque<(Job, Arc<Latch>)>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -1838,21 +1874,22 @@ fn workers() -> &'static Workers {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
+                    let (job, latch) = {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
+                            if let Some(item) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
+                                break item;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
                     job();
+                    latch.complete();
                 }
             });
         }
@@ -1876,34 +1913,33 @@ fn wide(jobs: Vec<Job>) {
 /// Jobs handed to the kept threads ([`wide_spawn`]) and not waited for
 /// yet; waited for when dropped.
 pub(crate) struct Spawned {
-    left: Option<Arc<(Mutex<usize>, std::sync::Condvar)>>,
+    left: Option<Arc<Latch>>,
 }
 
 /// Hands `jobs` to the kept threads and returns at once. [`Spawned::wait`]
 /// (or its drop) does what is still queued on the waiting thread, then waits
 /// for the rest: what the jobs borrow must outlive that.
 pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
-    if jobs.is_empty() {
+    let count = jobs.len();
+    if count == 0 {
         return Spawned { left: None };
     }
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new(Latch::new(count));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
+            queue.push_back((job, left.clone()));
         }
     }
-    workers.more.notify_all();
+    if count >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        for _ in 0..count {
+            workers.more.notify_one();
+        }
+    }
     Spawned { left: Some(left) }
 }
 
@@ -1920,20 +1956,17 @@ impl Spawned {
         };
         let workers = workers();
         loop {
-            let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-            match job {
-                Some(job) => {
+            let item = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            match item {
+                Some((job, latch)) => {
                     workers.there.fetch_sub(1, Ordering::AcqRel);
-                    job()
+                    job();
+                    latch.complete();
                 }
                 None => break,
             }
         }
-        spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *n > 0 {
-            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-        }
+        left.wait();
     }
 }
 
@@ -6072,7 +6105,7 @@ pub(crate) fn copies_changed() -> u64 {
 }
 
 /// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+const FOUND_MOST: usize = 4096;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
@@ -6091,9 +6124,10 @@ fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
 }
 
+#[inline]
 fn found_at(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    (h >> 52) as usize & (FOUND_MOST - 1)
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
@@ -6124,11 +6158,40 @@ fn remember(address: u64, len: u64, changed: Option<(u64, u64)>, shadow: &Arc<Sh
     });
 }
 
-/// Whether this thread keeps the copies it found itself ([`HELD`]): a thread
-/// that translates lists, with `VICTORY_FOUND_HELD` (on; `0`: it remembers
-/// them as every other thread does, [`FOUND`] and [`RECENT`]).
+thread_local! {
+    /// Active scoped `HELD` nesting depth on non-translating worker threads
+    /// (e.g. `victory-views-*` / `victory-aside` during `heap_buffer_pass`).
+    static HELD_SCOPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with [`HELD`] caching enabled on the current thread and releases
+/// any held copies immediately on exit so no idle windows are retained.
+pub(crate) fn with_held_scope<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let release = HELD_SCOPED.with(|c| {
+                let n = c.get().saturating_sub(1);
+                c.set(n);
+                n == 0
+            });
+            if release && !self.0 {
+                let_go_held();
+            }
+        }
+    }
+    let was_translating = crate::list::thin::translating();
+    HELD_SCOPED.with(|c| c.set(c.get() + 1));
+    let _guard = Guard(was_translating);
+    f()
+}
+
+/// Whether this thread keeps held copies (`VICTORY_FOUND_HELD`, on): always on
+/// translating threads, and temporarily inside [`with_held_scope`].
+#[inline]
 fn held_here() -> bool {
-    crate::list::thin::translating() && crate::toggled!("VICTORY_FOUND_HELD")
+    (crate::list::thin::translating() || HELD_SCOPED.with(|c| c.get() > 0))
+        && crate::toggled!("VICTORY_FOUND_HELD")
 }
 
 /// Answers a translating thread keeps for [`HELD_FRAMES`] frames at most:
@@ -6204,6 +6267,7 @@ static HELD_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 impl Held {
     /// Lets go of every answer if they are too old or [`HELD_ROUND`] moved.
+    #[inline]
     fn fresh(&mut self) {
         let frame = crate::frame::current();
         let round = HELD_ROUND.load(Ordering::Relaxed);
@@ -6214,6 +6278,8 @@ impl Held {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn clear(&mut self) {
         if !std::mem::take(&mut self.kept) {
             return;
@@ -6553,7 +6619,7 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if quick && !held && let Some(shadow) = recent(address, end) {
         return Some(shadow);
     }
-    {
+    let (key, entry_end) = {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
@@ -6586,7 +6652,7 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 }
                 return Some(shadow.clone());
             }
-            Some(_) => {}
+            Some((key, entry)) => (*key, entry.end),
             None => {
                 // (Counted under the lock: no buffer holds the range now.)
                 let at = stamp(address, len);
@@ -6597,51 +6663,39 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 return loose(address, end, len <= 1, any);
             }
         }
-    }
-    let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
-        drop(map);
-        return loose(address, end, len <= 1, any);
     };
-    let entry = map.get_mut(&key)?;
-    if entry.shadow.is_none() {
-        changed(key.0, entry.end);
-        let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, false)));
-            return entry.shadow.clone();
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, crate::inplace::tells())));
-            return entry.shadow.clone();
-        }
+    // Build the host buffer OUTSIDE `BUFFERS.write()` so D3D12 resource creation
+    // and residency waits (0.5-2.2 ms) never stall all 12 concurrent command
+    // translator threads reading `BUFFERS`. If another thread races and installs
+    // the shadow first (or unregisters the entry), our unused `Shadow` drops
+    // cleanly outside the lock.
+    let buf_len = entry_end - key.0;
+    // Rounded up so that views ending in the buffer's last 256 bytes fit.
+    // Shaders write some buffers (unordered access), so not upload memory.
+    let size = buf_len.next_multiple_of(1 << 16);
+    // In place, if asked for and the memory can be opened
+    // (`crate::inplace::place_for`): the buffer is the title's own
+    // memory. Not the big ones `cards` puts in the card's memory: those
+    // are read too often to stay in the PC's.
+    let big = cards() && (size >= card_limits().0 || card_all());
+    // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
+    // title's 32-bit graphics heap in place, big or not.
+    let made: Arc<Shadow> = if let Some(placed) = crate::port::place_for(key.0, buf_len, false) {
+        Arc::new(Shadow::placed(placed, key.0, buf_len, false, false))
+    } else if !big && let Some(placed) = crate::inplace::place_for(key.0, buf_len, false) {
+        Arc::new(Shadow::placed(placed, key.0, buf_len, false, crate::inplace::tells()))
+    } else {
         let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
         let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        crate::host::name(&buffer, || format!("title buffer {:#x}+{buf_len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
         let (buffer, card) = match card_for(size) {
             Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+                crate::host::name(&on_card, || format!("title buffer {:#x}+{buf_len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
-                    len,
+                    len = buf_len,
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
@@ -6649,7 +6703,7 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
-                touched: Default::default(),
+                    touched: Default::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -6658,28 +6712,43 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
+        if buf_len >= 16 << 20 {
             tracing::info!(
                 start = format_args!("{:#x}", key.0),
-                len,
+                len = buf_len,
                 "large buffer copied to the host"
             );
         } else {
             tracing::debug!(
                 start = format_args!("{:#x}", key.0),
-                len,
+                len = buf_len,
                 "buffer copied to the host"
             );
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, key.0, buf_len);
         shadow.card = card;
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+        Arc::new(shadow)
+    };
+    let (winner, inserted_card) = {
+        let mut map = buffers();
+        let Some(entry) = map.get_mut(&key) else {
+            drop(map);
+            drop(made);
+            return loose(address, end, len <= 1, any);
+        };
+        if let Some(existing) = &entry.shadow {
+            (existing.clone(), false)
+        } else {
+            changed(key.0, entry.end);
+            let has_card = made.card.is_some();
+            entry.shadow = Some(made.clone());
+            (made, has_card)
         }
-        entry.shadow = Some(shadow);
+    };
+    if inserted_card {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&winner));
     }
-    entry.shadow.clone()
+    Some(winner)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -7529,8 +7598,9 @@ pub(crate) fn near(va: u64) -> String {
 /// The counts a copy found for `[address, address + len)` is valid at
 /// ([`stamp`]): while they stay the same, a lookup there finds the same copy.
 /// `None`: too wide to tell.
-pub(crate) fn copies_stamp(address: u64, len: u64) -> Option<(u64, u64)> {
-    stamp(address, len)
+pub(crate) fn copies_stamp(address: u64, len: u64) -> Option<(u64, u64, u64)> {
+    let (global, scoped) = stamp(address, len)?;
+    Some((global, scoped, LOOSE_GONE.load(Ordering::Acquire)))
 }
 
 /// Buffers a thread found lately ([`lookup`]), by the stretch of title memory

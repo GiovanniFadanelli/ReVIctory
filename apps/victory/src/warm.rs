@@ -94,6 +94,67 @@ fn select_pipelines(
     all
 }
 
+/// Reports shader translation & pipeline warm freshness for the current build
+/// and environment settings on one machine-readable stdout line (`victory warm --check`).
+pub fn check_status() -> Result<()> {
+    let dir = folder()?;
+    let shaders_dir = dir.with_file_name("shaders");
+    victory_hle::known_pipelines::use_translations(shaders_dir.clone());
+    let shader_key = victory_hle::modules::d3d12x::translation_key();
+    let fingerprint = known::fingerprint();
+    let kept = format!("{fingerprint}{KEPT}");
+    let trust_old = std::env::var_os("VICTORY_WARM_TRUST_OLD").is_some_and(|v| v == "1");
+
+    let stamp = std::fs::read_to_string(shaders_dir.join("last-build.txt")).unwrap_or_default();
+    let (stored_key, shaders_count) = stamp
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .first_chunk::<2>()
+        .map_or(("", 0usize), |&[k, n]| (k, n.parse().unwrap_or(0)));
+    let shaders_fresh = !shader_key.is_empty() && stored_key == shader_key && shaders_count > 0;
+    let shaders_any = shaders_count > 0
+        || std::fs::read_dir(&shaders_dir)
+            .ok()
+            .is_some_and(|mut it| it.any(|e| e.ok().is_some_and(|e| e.file_name() != "last-build.txt")));
+
+    let keys = known::keys(&dir);
+    let listed = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
+    let mut done: HashSet<&str> = HashSet::new();
+    for line in listed.lines() {
+        if let Some((of, key)) = line.split_once(' ')
+            && (of == kept || (trust_old && of == fingerprint))
+        {
+            done.insert(key);
+        }
+    }
+    let bad: HashSet<String> = if known::bad_list_disabled() {
+        HashSet::new()
+    } else {
+        let text = std::fs::read_to_string(dir.join(known::WARM_BAD_FILE)).unwrap_or_default();
+        known::parse_bad_keys(&text, &fingerprint)
+    };
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let early: HashSet<&str> = early.lines().collect();
+
+    let used_total = keys.iter().filter(|k| early.contains(k.as_str()) && !bad.contains(k.as_str())).count();
+    let used_missing = select_pipelines(&keys, &done, &bad, &early, false, true, None).len();
+    let known_total = keys.iter().filter(|k| !bad.contains(k.as_str())).count();
+    let known_missing = select_pipelines(&keys, &done, &bad, &early, false, false, None).len();
+
+    println!(
+        "CACHE_STATUS shaders_fresh={} shaders_any={} shaders_count={} used_total={} used_missing={} known_total={} known_missing={} fp={}",
+        u8::from(shaders_fresh),
+        u8::from(shaders_any),
+        shaders_count,
+        used_total,
+        used_missing,
+        known_total,
+        known_missing,
+        fingerprint
+    );
+    Ok(())
+}
+
 pub fn run(
     jobs: Option<usize>,
     limit: Option<usize>,
@@ -101,6 +162,7 @@ pub fn run(
     used: bool,
     these: Option<String>,
     threads: usize,
+    progress: bool,
 ) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -169,7 +231,12 @@ pub fn run(
             String::new()
         }
     );
-    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    if progress {
+        println!("PROGRESS warm 0 {} 0 0 0", all.len());
+        let _ = std::io::stdout().flush();
+    }
+    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize, 0usize));
+    let last_emit_ms = AtomicUsize::new(0);
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -186,11 +253,32 @@ pub fn run(
             let mut state = lock(&state);
             state.0.push(ms);
             state.1 += usize::from(!there);
+            if ms < CACHED_MS {
+                state.3 += 1;
+            }
             let count = state.0.len();
+            let cached_so_far = state.3;
             if count.is_multiple_of(1000) {
                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
             }
             drop(state);
+            if progress {
+                let elapsed_ms = began.elapsed().as_millis() as usize;
+                let prev = last_emit_ms.load(Ordering::Relaxed);
+                if (elapsed_ms.saturating_sub(prev) >= 120 || count == all.len())
+                    && last_emit_ms
+                        .compare_exchange(prev, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let compiled_so_far = count.saturating_sub(cached_so_far);
+                    println!(
+                        "PROGRESS warm {count} {} {cached_so_far} {compiled_so_far} {}",
+                        all.len(),
+                        elapsed_ms / 1000
+                    );
+                    let _ = std::io::stdout().flush();
+                }
+            }
             let _ = writeln!(lock(&done_out), "{kept} {}", keys[n]);
         },
         |n, why| {
@@ -199,10 +287,20 @@ pub fn run(
             lock(&state).2 += 1;
         },
     )?;
-    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (mut times, refused, crashed, _) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     let cached = times.iter().filter(|&&ms| ms < CACHED_MS).count();
+    if progress {
+        let compiled = times.len().saturating_sub(cached);
+        println!(
+            "PROGRESS warm {} {} {cached} {compiled} {}",
+            all.len(),
+            all.len(),
+            began.elapsed().as_secs()
+        );
+        let _ = std::io::stdout().flush();
+    }
     println!(
         "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); {cached} came from the driver's \
          cache (under {CACHED_MS} ms), {} were compiled; ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",

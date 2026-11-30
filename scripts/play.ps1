@@ -148,6 +148,7 @@ param(
     [switch]$SoftPages,
     [switch]$NoSoftPages,
     [switch]$Memory,
+    [switch]$GpuOpt,
     [switch]$Log,
     [switch]$StreamLog,
     [switch]$Warm,
@@ -207,7 +208,7 @@ if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
 if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
-    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'; $settings.VICTORY_UP_QUEUE = '1'
+    $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
@@ -241,6 +242,12 @@ if ($SoftPages) {
     $settings.VICTORY_SOFT_TITLE_MAPS = '2'; $settings.VICTORY_SOFT_WRITE_PAGES = '1'
 }
 if ($Memory) { $settings.VICTORY_POOL_BLOCK_MB = '32'; $settings.VICTORY_POOL_EVACUATE = '1' }
+if ($GpuOpt) {
+    $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
+    $settings.VICTORY_JOIN_BARRIERS_MORE = '1'; $settings.VICTORY_JOIN_CLAMP_BARRIERS = '1'
+    $settings.VICTORY_TARGET_BARRIERS = '1'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
+    $settings.VICTORY_LEGACY_MUL = 'data'
+}
 if ($Log) {
     $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + '.log'
     $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "revictory\logs\$name"

@@ -126,6 +126,9 @@ enum Command {
         /// one line each: hash, where it was found, why.
         #[arg(long)]
         list: Option<PathBuf>,
+        /// Emit machine-readable `PROGRESS` lines for the launcher UI.
+        #[arg(long, hide = true)]
+        progress: bool,
     },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
@@ -159,6 +162,12 @@ enum Command {
         /// (Threads such a process makes them on.)
         #[arg(long, hide = true, default_value_t = 1)]
         threads: usize,
+        /// Report shader & pipeline cache freshness and exit.
+        #[arg(long, hide = true)]
+        check: bool,
+        /// Emit machine-readable `PROGRESS` lines for the launcher UI.
+        #[arg(long, hide = true)]
+        progress: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -278,9 +287,15 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs, wave)
         }
-        Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
+        Command::Shaders { paths, jobs, list, progress } => translate::precompile(paths, jobs, list, progress),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, threads } => warm::run(jobs, limit, again, used, these, threads),
+        Command::Warm { jobs, limit, again, used, these, threads, check, progress } => {
+            if check {
+                warm::check_status()
+            } else {
+                warm::run(jobs, limit, again, used, these, threads, progress)
+            }
+        }
         Command::Run {
             exe,
             unimplemented,

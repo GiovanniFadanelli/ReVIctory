@@ -513,6 +513,7 @@ pub(crate) fn join_barriers() -> bool {
 /// `held`: records the barriers before the pass (the list's own call, or
 /// held with others, [`join_barriers`]).
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn record(
     c: &Clamp,
     shape: Shape,
@@ -549,5 +550,54 @@ pub(super) fn record(
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);
+    }
+}
+
+/// Same as [`record`], recording through [`crate::host::rec::Rec`] so that:
+/// - when `join_first` ([`join_barriers`]) is set, `first` coalesces with
+///   previously held barriers and flushes right before `Dispatch` (via `Deref`
+///   on `rec`) instead of prematurely flushing before `record_rec` is entered;
+/// - the trailing `dst: UAV -> INDIRECT_ARGUMENT` transition goes through
+///   `rec.barriers` so it coalesces with following title barriers before the
+///   next `ExecuteIndirect`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_rec(
+    c: &Clamp,
+    shape: Shape,
+    rec: &crate::host::rec::Rec,
+    join_first: bool,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: &[u64],
+    jobs: u64,
+) {
+    let after = transition(
+        dst,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    );
+    let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+    // SAFETY: an open list; our root signature and pipeline; live buffers:
+    // the sources and the table are read in the common state (promoted).
+    unsafe {
+        if join_first {
+            rec.barriers(&first);
+        } else {
+            rec.ResourceBarrier(&first);
+        }
+        let s = rec.quiet();
+        s.SetComputeRootSignature(&c.root);
+        s.SetPipelineState(&c.pso);
+        for i in 0..shape.sources {
+            s.SetComputeRootShaderResourceView(i as u32, sources.get(i).or(sources.first()).copied().unwrap_or(0));
+        }
+        let n = shape.sources as u32;
+        s.SetComputeRootShaderResourceView(n, jobs);
+        s.SetComputeRootUnorderedAccessView(n + 1, dst.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(n + 2, budget);
+        rec.Dispatch(shape.groups(), 1, 1);
+        // Nothing else the pass writes is read before the next full wait
+        // (the budget, by the next pass): only the records have to be there.
+        rec.barriers(&[after]);
     }
 }

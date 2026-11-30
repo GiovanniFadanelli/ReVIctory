@@ -63,6 +63,8 @@ pub(crate) fn streaming_1155() -> bool {
 }
 
 static HOOKS: OnceLock<SoftHooks> = OnceLock::new();
+/// Optional multi-page batched `read_write(at, host, len, write) -> bytes_done`.
+static BATCH_RW: OnceLock<fn(usize, *mut u8, usize, bool) -> usize> = OnceLock::new();
 /// Whether a page was ever shown by the table: the hot paths' way out.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -71,6 +73,12 @@ pub fn use_soft_pages(hooks: SoftHooks) {
     let _ = HOOKS.set(hooks);
     // Faults on such pages come to the guards' handler first.
     crate::watch::install();
+}
+
+/// Installs an optional multi-page batched `read_write` hook that processes a
+/// contiguous run of soft pages under one table lock.
+pub fn use_soft_pages_batch(read_write_run: fn(usize, *mut u8, usize, bool) -> usize) {
+    let _ = BATCH_RW.set(read_write_run);
 }
 
 /// Bits per 64 KiB page, in pieces of 4 GiB made when first needed and
@@ -1189,14 +1197,43 @@ pub(crate) fn through(
     let mut ok = true;
     // A run of pages not the table's, copied in one go.
     let mut run: Option<usize> = None;
+    let batch_rw = BATCH_RW.get().copied();
     let mut piece = at;
     while piece < end {
         let next = ((piece / PAGE + 1) * PAGE).min(end);
-        let host_at = host.wrapping_add(piece - at);
         if SOFT.get(piece / PAGE) {
             if let Some(from) = run.take() {
                 ok &= plain(from, host.wrapping_add(from - at), piece - from);
             }
+            if let Some(batch_rw) = batch_rw {
+                let mut soft_end = next;
+                while soft_end < end && SOFT.get(soft_end / PAGE) {
+                    soft_end = ((soft_end / PAGE + 1) * PAGE).min(end);
+                }
+                let mut pos = piece;
+                let mut pages = 0u64;
+                while pos < soft_end {
+                    let done = batch_rw(pos, host.wrapping_add(pos - at), soft_end - pos, write);
+                    if done > 0 {
+                        pages += ((pos + done - 1) / PAGE - pos / PAGE + 1) as u64;
+                        if write {
+                            bytes_changed(pos, done);
+                        }
+                        pos += done;
+                    }
+                    if pos < soft_end {
+                        // Not the table's any more (unmapped meanwhile): fall back for this page.
+                        let next_p = ((pos / PAGE + 1) * PAGE).min(soft_end);
+                        ok &= plain(pos, host.wrapping_add(pos - at), next_p - pos);
+                        pages += 1;
+                        pos = next_p;
+                    }
+                }
+                COUNTS[usize::from(write)].fetch_add(pages, Ordering::Relaxed);
+                piece = soft_end;
+                continue;
+            }
+            let host_at = host.wrapping_add(piece - at);
             let done = (hooks.read_write)(piece, host_at, next - piece, write);
             if !done {
                 // Not the table's any more (unmapped meanwhile): as a page

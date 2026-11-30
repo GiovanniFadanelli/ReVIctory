@@ -4332,6 +4332,7 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                self.quick_is(f.index, f.key);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was == 0 {
                     crate::flashrec::note(|| format!("shown slot {} {}", f.index, view_said(f.key)));
@@ -4690,6 +4691,9 @@ impl HostHeap {
     /// `texture`, whether it now holds a view of a texture the title may
     /// fill; `seen` as for [`HostHeap::note_buffer`].
     fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
+        if !texture && !self.queued.may(index) {
+            return;
+        }
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         // A table's slot lately: the draw that reads it uploads its
@@ -4768,7 +4772,9 @@ impl HostHeap {
             }
             _ => false,
         };
-        self.queue_texture(index, texture, seen, crate::frame::current());
+        if texture || self.queued.may(index) {
+            self.queue_texture(index, texture, seen, crate::frame::current());
+        }
         #[cfg(feature = "diagnostics")]
         if !seen
             && let Some(View::Placed(false, resource, desc)) = view
@@ -5494,6 +5500,9 @@ impl HostHeap {
             && let Some(view) = view_at(i, generation)
         {
             return Some(view);
+        }
+        if tag != VIEW_TAG && !for_draw && self.made.get(index) == Some(0) {
+            return None;
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
@@ -10263,7 +10272,7 @@ struct MirrorCache {
     start: usize,
     step: usize,
     /// Record → (place, whether a twin was made, the stamp, what it keeps).
-    made: std::collections::HashMap<u64, (u32, bool, (u64, u64), Kept), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made: std::collections::HashMap<u64, (u32, bool, (u64, u64, u64), Kept), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The frame it was last begun anew in.
     begun: u64,
     /// [`MIRROR_ROUND`] when it was begun anew.
@@ -10395,10 +10404,18 @@ fn made_view_with(
     keep: &mut dyn FnMut(KeepIt<'_>),
 ) -> bool {
     let owned = |kept: Option<Kept>, keep: &mut dyn FnMut(KeepIt<'_>)| kept.map(|kept| keep(KeepIt::Owned(kept))).is_some();
-    if !mirror_cache_on() || !view.is_buffer() || matches!(view, View::Constant(..) | View::Placed(..)) {
-        return owned(make_twinned(view, at, twin), keep);
-    }
-    let Some((address, len)) = buffer_range(view) else {
+    let range = match view {
+        View::Constant(..) => None,
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            (len > 0).then_some((address, len))
+        }
+        View::Placed(..) => None,
+        _ if view.is_buffer() => buffer_range(view),
+        _ => None,
+    };
+    let Some((address, len)) = mirror_cache_on().then_some(range).flatten() else {
         return owned(make_twinned(view, at, twin), keep);
     };
     let Some(stamp) = crate::shadow::copies_stamp(address, len.max(1)) else {
@@ -10438,7 +10455,7 @@ fn made_view_with(
                     null_buffer_view(twin);
                 }
             }
-            MIRROR_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bump(&MIRROR_HITS, 4);
             keep(KeepIt::Lent(kept.as_ref()));
             return true;
         }
@@ -10482,7 +10499,7 @@ pub(crate) fn mirror_hits() -> u64 {
 
 thread_local! {
     /// Counts of this thread not added to their counters yet ([`bump`]).
-    static BUMPS: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static BUMPS: std::cell::Cell<[u32; 5]> = const { std::cell::Cell::new([0; 5]) };
 }
 
 /// One more for `counter` (the `which`th of [`BUMPS`]), added in batches of

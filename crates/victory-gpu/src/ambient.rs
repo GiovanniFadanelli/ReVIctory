@@ -1068,9 +1068,12 @@ void keep(uint3 at : SV_DispatchThreadID) {
     if (constant < 0.0 && at.x >= 40 && at.x < 46 && at.y >= 14 && at.y < 18) cell += -constant;
     cells[at.y * CX + at.x] = float4(cell, 1.0);
 }
+groupshared uint gs_mbins[BINS];
+groupshared float gs_mcap;
+groupshared float4 gs_msum[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
+[numthreads(64, 1, 1)]
+void mean(uint3 gtid : SV_GroupThreadID) {
     // A few bright cells (a sign, a lamp, a lit window coming into view)
     // do not lift the light everywhere: no cell counts for more than the
     // tenth brightest of them or four times the middle one, whichever is
@@ -1078,14 +1081,25 @@ void mean() {
     // (`gather`), as the share above it in its fourth part. (strength below
     // 0, never so in a run: the rule before, for the replayer's
     // comparisons.)
+    uint tid = gtid.x;
     bool robust = strength >= 0.0;
-    uint bins[BINS];
-    for (uint o = 0; o < BINS; o++) bins[o] = 0;
-    for (uint i = 0; i < CELLS; i++) bins[octave(energy(cells[i].rgb))] += 1;
-    float cap = robust ? max(max(quantile(bins, 0.9), 4.0 * quantile(bins, 0.5)), 1e-6) : 3.4e38;
+    if (tid < BINS) gs_mbins[tid] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = tid; i < CELLS; i += 64u) {
+        uint ig;
+        InterlockedAdd(gs_mbins[octave(energy(cells[i].rgb))], 1u, ig);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0u) {
+        uint bins[BINS];
+        for (uint o = 0u; o < BINS; o++) bins[o] = gs_mbins[o];
+        gs_mcap = robust ? max(max(quantile(bins, 0.9), 4.0 * quantile(bins, 0.5)), 1e-6) : 3.4e38;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float cap = gs_mcap;
     float3 sum = 0;
     float wsum = 0;
-    for (uint j = 0; j < CELLS; j++) {
+    for (uint j = tid; j < CELLS; j += 64u) {
         float3 c = cells[j].rgb;
         float l = energy(c);
         float k = l > cap ? cap / l : 1.0;
@@ -1097,8 +1111,16 @@ void mean() {
         sum += c * k * w;
         wsum += w;
     }
+    gs_msum[tid] = float4(sum, wsum);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) gs_msum[tid] += gs_msum[tid + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid != 0u) return;
+    float4 tot = gs_msum[0];
     float4 was = cells[CELLS];
-    float3 now = sum / max(wsum, 1.0);
+    float3 now = tot.rgb / max(tot.a, 1.0);
     // (`jump` > 0: a change of more than that factor either way is
     // followed at once, as a new room is.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
@@ -1129,33 +1151,59 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 gs_gpos[64];
+groupshared float4 gs_gcol[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    bool valid = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0, 0, 1);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float4 cell = cells[i];
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        // What a bright cell has above the others' (`mean`) lights only
-        // what is near it. Distant sky cells (`c.z > 900`) are down-weighted so
-        // a patch of bright twilight/daylight sky seen through a doorway or
-        // window does not flood indoor room bounce with sky color.
-        float3 L = cell.rgb * (1.0 + max(cell.a - 1.0, 0.0) * r2 / (dd + r2));
-        float w = (c.w / (dd + r2)) * (c.z > 900.0 ? 0.1 : 1.0);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    // Compute directional sky-share SH in the same LDS-tiled loop so live
+    // reflections do not repeat the 2,304-cell gather.
+    float sky_whole = 0, sky_share_acc = 0;
+    float3 sky_toward = 0, sky_open = 0;
+    for (uint base = 0u; base < CELLS; base += 64u) {
+        gs_gpos[gi] = cells[CELLS + 1 + base + gi];
+        gs_gcol[gi] = cells[base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            for (uint k = 0u; k < 64u; k++) {
+                float4 c = gs_gpos[k];
+                float4 cell = gs_gcol[k];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float inv_dr = rcp(dd + r2);
+                bool is_sky = c.z > 900.0;
+                // What a bright cell has above the others' (`mean`) lights only
+                // what is near it. Distant sky cells (`c.z > 900`) are down-weighted so
+                // a patch of bright twilight/daylight sky seen through a doorway or
+                // window does not flood indoor room bounce with sky color.
+                float3 L = cell.rgb * (1.0 + max(cell.a - 1.0, 0.0) * (r2 * inv_dr));
+                float w_raw = c.w * inv_dr;
+                float w = is_sky ? (w_raw * 0.1) : w_raw;
+                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+                float sw = is_sky ? (w_raw * 0.15) : w_raw;
+                sky_whole += sw;
+                sky_toward += sw * dir;
+                if (is_sky) {
+                    sky_share_acc += sw;
+                    sky_open += sw * dir;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!valid) return;
     // Scaled to the slow mean while the light rises (`mean`; 0: not yet
     // written).
     float scale = asfloat(stats.Load(SCALE_AT));
@@ -1164,10 +1212,14 @@ void gather(uint3 at : SV_DispatchThreadID) {
     toward /= whole;
     whole /= scale;
     light /= whole;
-    uint at0 = (at.y * PX + at.x) * 3;
+    uint idx = at.y * PX + at.x;
+    uint at0 = idx * 3;
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    sky_whole = max(sky_whole, 1e-6);
+    float sh = sky_share_acc / sky_whole;
+    sky[idx] = float4(sky_open / sky_whole - sh * (sky_toward / sky_whole), sh);
 }
 #endif
 
@@ -1177,32 +1229,45 @@ void gather(uint3 at : SV_DispatchThreadID) {
 // not the garbage), in `stats` from TALLY; then its median at TITLE_AT, with
 // how many places were tallied, and the tally cleared for the next frame.
 RWTexture2D<uint> light : register(u0);
+groupshared uint gs_tbins[BINS];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void tally(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
-    float2 cell = size / float2(PX, PY);
-    float lsum = 0.0, lmax = 0.0, zsum = 0.0;
-    uint valid = 0;
-    for (uint k = 0; k < 4; k++) {
-        int2 p = int2((float2(at.xy) + float2(k & 1, k >> 1) * 0.5 + 0.25) * cell);
-        float z = seen(p, size).z;
-        if (z > 900.0) continue;
-        float3 c = unpack(light[p]);
-        if (corrupt_rgb(c)) continue;
-        float l = dot(c, LUMA);
-        lsum += l;
-        lmax = max(lmax, l);
-        zsum += z;
-        valid += 1;
-        uint ignored;
-        stats.InterlockedAdd(TALLY + 4 * octave(l), 1, ignored);
+[numthreads(8, 8, 1)]
+void tally(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi < BINS) gs_tbins[gi] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (at.x < PX && at.y < PY) {
+        float2 size = float2(width, height);
+        float2 cell = size / float2(PX, PY);
+        float lsum = 0.0, lmax = 0.0, zsum = 0.0;
+        uint valid = 0;
+        for (uint k = 0; k < 4; k++) {
+            int2 p = int2((float2(at.xy) + float2(k & 1, k >> 1) * 0.5 + 0.25) * cell);
+            float z = seen(p, size).z;
+            if (z > 900.0) continue;
+            float3 c = unpack(light[p]);
+            if (corrupt_rgb(c)) continue;
+            float l = dot(c, LUMA);
+            lsum += l;
+            lmax = max(lmax, l);
+            zsum += z;
+            valid += 1;
+            uint ignored;
+            InterlockedAdd(gs_tbins[octave(l)], 1u, ignored);
+        }
+        // Keep a robust per-point local title light (dropping the single brightest
+        // sample when 3+ are valid) for the per-place outdoors gate.
+        float local_l = valid >= 3 ? (lsum - lmax) / float(valid - 1) : (valid > 0 ? lsum / float(valid) : 0.0);
+        float local_z = valid > 0 ? zsum / float(valid) : 1000.0;
+        sky[LOCAL_RAW + at.y * PX + at.x] = float4(local_l, float(valid), local_z, 0.0);
     }
-    // Keep a robust per-point local title light (dropping the single brightest
-    // sample when 3+ are valid) for the per-place outdoors gate.
-    float local_l = valid >= 3 ? (lsum - lmax) / float(valid - 1) : (valid > 0 ? lsum / float(valid) : 0.0);
-    float local_z = valid > 0 ? zsum / float(valid) : 1000.0;
-    sky[LOCAL_RAW + at.y * PX + at.x] = float4(local_l, float(valid), local_z, 0.0);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < BINS) {
+        uint cnt = gs_tbins[gi];
+        if (cnt > 0u) {
+            uint ignored;
+            stats.InterlockedAdd(TALLY + 4u * gi, cnt, ignored);
+        }
+    }
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -1246,6 +1311,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef ALPHA
 RWTexture3D<float3> alpha_light : register(u0);
+groupshared float gs_alpha_sky;
 // Bound the alpha light froxels (32x16x64, R11G11B10F) after
 // `CS_SpatialFilterAlpha`: without rays every missed froxel gets the sky
 // probe's light, making indoor glass, smoke, particles and haze glow sky-blue.
@@ -1253,7 +1319,17 @@ RWTexture3D<float3> alpha_light : register(u0);
 // share from `sky_share`), and zero froxels are left alone.
 [RootSignature(RS)]
 [numthreads(8, 4, 2)]
-void bound_alpha(uint3 at : SV_DispatchThreadID) {
+void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0u) {
+        float clear = 0, counted = 0;
+        for (uint b = 0; b < BANDS; b++) {
+            float4 band = sky[PX * PY + b];
+            clear += max(band.x, 0.0) * band.y;
+            counted += band.y;
+        }
+        gs_alpha_sky = smoothstep(0.03, 0.15, clear / max(counted, 1.0));
+    }
+    GroupMemoryBarrierWithGroupSync();
     uint w, h, d;
     alpha_light.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
@@ -1285,18 +1361,9 @@ void bound_alpha(uint3 at : SV_DispatchThreadID) {
         }
     }
 
-    float clear = 0, counted = 0;
-    for (uint b = 0; b < BANDS; b++) {
-        float4 band = sky[PX * PY + b];
-        clear += max(band.x, 0.0) * band.y;
-        counted += band.y;
-    }
     float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
     float lit = sky_lit_of(place_title);
-    float view_open = max(
-        lit * smoothstep(0.03, 0.15, clear / max(counted, 1.0)),
-        lit * outdoors_of(place_title)
-    );
+    float view_open = max(lit * gs_alpha_sky, lit * outdoors_of(place_title));
     if (view_open >= 1.0) return;
 
     // Near the camera (inside the room) follow the slow room mean; indoors,
@@ -1334,27 +1401,24 @@ void raise(uint3 at : SV_DispatchThreadID) {
     int2 p = int2(at.xy);
     float3 c;
     float3 n = normal_at(p, size, c);
-    // How open it is (as in beloooo's cd9f78ce).
-    float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = noise_at(p);
-    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
-        float sum = 0.0;
-        const int N = 12;
-        for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
-            float vv = dot(v, v);
-            float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
-        }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
-    }
-    float3 found;
+    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     if (constant > 0.0) {
-        found = float3(1.0, 0.98, 0.94) * constant * open;
-        light[p] = pack(found);
+        float open = 1.0;
+        if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+            float sum = 0.0;
+            const int N = 12;
+            for (int i = 0; i < N; i++) {
+                float a = i * 2.399963 + noise * 6.2831853;
+                float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+                float3 v = seen(p + int2(round(o)), size) - c;
+                float vv = dot(v, v);
+                float over = dot(v, n) - 0.004 * c.z - 0.005;
+                sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            }
+            open = saturate(1.0 - strength * 2.0 * sum / N);
+        }
+        light[p] = pack(float3(1.0, 0.98, 0.94) * constant * open);
         return;
     }
     // Between the four points around, those at its own depth first.
@@ -1371,34 +1435,60 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w[k];
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    float3 found_u = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    found_u = clamp(found_u, 0.2 * all, 2.5 * all);
+    found_u = lerp(found_u, cells[CELLS].rgb, 0.2) * level;
+
     float3 was = unpack(light[p]);
     // Filter corrupted/uninitialized probes (magenta or 0xffffffff white) on AMD.
-    if (corrupt_rgb(was)) was = 0.0;
+    bool is_bad = corrupt_rgb(was);
+    if (is_bad) was = 0.0;
     float left = dot(was, LUMA);
     float has = left;
-    float estimate = max(dot(found, LUMA), 1e-6);
-    // The title's own light this frame (its median), counted for as much as
-    // it can be true: for `fresh` seconds after the light around jumped (a
-    // new room) not at all at first, as its history holds the place before.
     float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
     float typical = title_light() * ramp;
+    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, has / typical) : 1.0;
+    float est_u = max(dot(found_u, LUMA), 1e-6);
     // Indoors (`sky_lit() == 0`), tighter spike bound kills isolated bright
     // probe speckles on dark walls while preserving outdoor sun/sky contrast.
     float room_most = lerp(min(most, 1.5), most, sky_lit());
-    float top = max(estimate * lerp(1.0, room_most, ramp), typical * room_most);
-    was *= min(1.0, top / max(has, 1e-6));
-    // Raised only where the title's light is missing: by the share of the
-    // estimate its typical light does not give (all of it indoors, where it
-    // leaves black), and at pixels far below its typical light (blocks it
-    // left black).
+    float most_r = lerp(1.0, room_most, ramp);
+    bool is_probe = probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0;
+
+    // Since 0 <= open <= 1, `estimate <= est_u`: when `typical >= est_u`,
+    // `hole == 0`, and `typical * room_most >= est_u * most_r`, crease AO cannot
+    // change `lack`, `top`, or `written` (outdoors: skips 12-tap SSAO).
+    float open = 1.0;
+    if (strength > 0.0 && px >= 1.5 && c.z < 400.0
+        && (is_probe || typical < est_u || hole > 0.0 || typical * room_most < est_u * most_r))
+    {
+        float ao_sum = 0.0;
+        const int N = 12;
+        float inv_r2 = rcp(radius * radius);
+        for (int i = 0; i < N; i++) {
+            float a = i * 2.399963 + noise * 6.2831853;
+            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+            float3 v = seen(p + int2(round(o)), size) - c;
+            float vv = dot(v, v);
+            float over = dot(v, n) - 0.004 * c.z - 0.005;
+            ao_sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
+        }
+        open = saturate(1.0 - strength * 2.0 * ao_sum / N);
+    }
+    float3 found = found_u * open;
+    float estimate = max(dot(found, LUMA), 1e-6);
+    float top = max(estimate * most_r, typical * room_most);
     float lack = saturate(1.0 - typical / estimate);
-    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, has / typical) : 1.0;
-    float3 written = max(was, found * max(lack, hole));
-    light[p] = pack(written);
-    if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
+    float lift = max(lack, hole);
+    bool clamped = has > top;
+    if (clamped) {
+        was *= top / max(has, 1e-6);
+    }
+    float3 written = lift > 0.0 ? max(was, found * lift) : was;
+    if (is_bad || clamped || lift > 0.0) {
+        light[p] = pack(written);
+    }
+    if (is_probe) {
         uint ignored;
         stats.InterlockedAdd(0, 1, ignored);
         stats.InterlockedAdd(4, uint(min(left, 1000.0) * 256.0), ignored);
@@ -1426,36 +1516,68 @@ float3 probe_at(uint i) {
     return any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
 }
 
-// At the 160x90 points, as `gather` weighs the cells: the share of them
-// that is sky (seen at the far plane), as a mean and a direction.
+groupshared float4 gs_spos[64];
+groupshared float gs_lo[64];
+groupshared float gs_hi[64];
+groupshared uint gs_bcnt[BANDS];
+groupshared uint gs_bclr[BANDS];
+groupshared uint gs_pbins[BINS];
+groupshared float gs_ptop;
+groupshared float3 gs_psum[64];
+
+// Standalone 1-group pass that computes the 8 elevation sky bands (used by
+// live runs where `gather` already populated `sky[0..PX*PY]`).
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void sky_share(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
-    float r2 = 0.25 + 0.0025 * p.z * p.z;
-    float whole = 0, share = 0;
-    float3 toward = 0, open = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = (c.w / (dd + r2)) * (c.z > 900.0 ? 0.15 : 1.0);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        float s = c.z > 900.0 ? w : 0.0;
-        whole += w;
-        toward += w * dir;
-        share += s;
-        open += s * dir;
+[numthreads(64, 1, 1)]
+void sky_bands(uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.x;
+    float lo = 1.0, hi = -1.0;
+    for (uint i = tid; i < CELLS; i += 64u) {
+        float y = normalize(cells[CELLS + 1 + i].xyz + float3(0, 0, 1e-6)).y;
+        lo = min(lo, y);
+        hi = max(hi, y);
     }
-    whole = max(whole, 1e-6);
-    share /= whole;
-    sky[at.y * PX + at.x] = float4(open / whole - share * toward / whole, share);
-    // Depth-aware spatial smoothing of the local title diffuse light over a
-    // +-4-point (+-64 px) neighborhood so indoor/outdoor boundaries follow real
-    // surfaces without bleeding across doorways or bridge decks.
+    gs_lo[tid] = lo;
+    gs_hi[tid] = hi;
+    if (tid < BANDS) {
+        gs_bcnt[tid] = 0u;
+        gs_bclr[tid] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            gs_lo[tid] = min(gs_lo[tid], gs_lo[tid + s]);
+            gs_hi[tid] = max(gs_hi[tid], gs_hi[tid + s]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float low = gs_lo[0], high = gs_hi[0];
+    float tall = max(high - low, 1e-4) / BANDS;
+    for (uint j = tid; j < CELLS; j += 64u) {
+        float4 c = cells[CELLS + 1 + j];
+        float y = normalize(c.xyz + float3(0, 0, 1e-6)).y;
+        uint b = min(uint((y - low) / tall), BANDS - 1u);
+        uint ig;
+        InterlockedAdd(gs_bcnt[b], 1u, ig);
+        if (c.z > 900.0) InterlockedAdd(gs_bclr[b], 1u, ig);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < BANDS) {
+        float counted = float(gs_bcnt[tid]);
+        float clear = float(gs_bclr[tid]);
+        sky[PX * PY + tid] = float4(counted > 0.0 ? clear / counted : -1.0, counted, low, high);
+    }
+}
+
+// Fast local-gate smoothing for live runs where `gather` already wrote
+// `sky[0..PX*PY]` and `sky_bands` wrote `sky[PX*PY..PX*PY+BANDS]`.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void sky_local(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) return;
+    float2 size = float2(width, height);
     float4 raw_here = sky[LOCAL_RAW + at.y * PX + at.x];
-    float ref_z = raw_here.y > 0.0 ? raw_here.z : p.z;
+    float ref_z = raw_here.y > 0.0 ? raw_here.z : seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size).z;
     float local_sum = 0.0, local_w = 0.0;
     for (int dy = -4; dy <= 4; dy += 2) {
         for (int dx = -4; dx <= 4; dx += 2) {
@@ -1469,70 +1591,178 @@ void sky_share(uint3 at : SV_DispatchThreadID) {
         }
     }
     sky[LOCAL_AT + at.y * PX + at.x] = local_w > 0.0 ? float4(local_sum / local_w, 1.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
-    // Eight bands of height of the whole view (by the cells' directions
-    // from the eye, between the lowest and the highest): the share of each
-    // that is sky; for directions the screen does not show.
-    uint band = at.y * PX + at.x;
-    if (band < BANDS) {
-        float low = 1.0, high = -1.0;
-        for (uint i = 0; i < CELLS; i++) {
-            float y = normalize(cells[CELLS + 1 + i].xyz + float3(0, 0, 1e-6)).y;
-            low = min(low, y);
-            high = max(high, y);
-        }
-        float tall = max(high - low, 1e-4) / BANDS;
-        float counted = 0, clear = 0;
-        for (uint j = 0; j < CELLS; j++) {
-            float4 c = cells[CELLS + 1 + j];
-            float y = normalize(c.xyz + float3(0, 0, 1e-6)).y;
-            if (min(uint((y - low) / tall), BANDS - 1) == band) {
-                counted += 1.0;
-                clear += c.z > 900.0 ? 1.0 : 0.0;
+}
+
+// Full standalone sky pass (for the frame replayer's `--reflect`): LDS-tiled
+// sky share at 160x90, depth-aware LOCAL_AT filter, parallel 8 elevation bands,
+// and optional sky probe sampling when `fresh > 0`.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    bool valid = at.x < PX && at.y < PY;
+    float2 size = float2(width, height);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0, 0, 1);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float whole = 0, share = 0;
+    float3 toward = 0, open = 0;
+    for (uint base = 0u; base < CELLS; base += 64u) {
+        gs_spos[gi] = cells[CELLS + 1 + base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            for (uint k = 0u; k < 64u; k++) {
+                float4 c = gs_spos[k];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = (c.w * rcp(dd + r2)) * (c.z > 900.0 ? 0.15 : 1.0);
+                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                if (c.z > 900.0) {
+                    share += w;
+                    open += w * dir;
+                }
             }
         }
-        sky[PX * PY + band] = float4(counted > 0.0 ? clear / counted : -1.0, counted, low, high);
+        GroupMemoryBarrierWithGroupSync();
     }
-    // The light of the sky probe over all directions (`sky_lit`): a mean of
-    // PROBE_N samples, none counting for more than eight times their median
-    // (the sun's disc, if the probe has it, does not make the sky bright).
-    // Only written here when `fresh > 0` (the frame replayer binds the probe on
-    // `OpaqueReflect`); in live runs `sample_probe` after `CS_RayMiss` writes
-    // `PROBE_AT` (and zeroes it when `VICTORY_REFLECT_SKYLIT` is off).
-    if (band == BANDS && fresh > 0.0) {
-        uint bins[BINS];
-        for (uint o = 0; o < BINS; o++) bins[o] = 0;
-        for (uint i = 0; i < PROBE_N; i++) bins[octave(dot(probe_at(i), LUMA))] += 1;
-        float top = 8.0 * max(quantile(bins, 0.5), 1e-6);
-        float3 sum = 0;
-        for (uint j = 0; j < PROBE_N; j++) {
-            float3 c = probe_at(j);
-            float l = dot(c, LUMA);
-            sum += l > top ? c * (top / l) : c;
+    if (valid) {
+        whole = max(whole, 1e-6);
+        share /= whole;
+        sky[at.y * PX + at.x] = float4(open / whole - share * (toward / whole), share);
+        float4 raw_here = sky[LOCAL_RAW + at.y * PX + at.x];
+        float ref_z = raw_here.y > 0.0 ? raw_here.z : p.z;
+        float local_sum = 0.0, local_w = 0.0;
+        for (int dy = -4; dy <= 4; dy += 2) {
+            for (int dx = -4; dx <= 4; dx += 2) {
+                int2 nb = clamp(int2(at.xy) + int2(dx, dy), int2(0, 0), int2(PX, PY) - 1);
+                float4 s = sky[LOCAL_RAW + uint(nb.y * PX + nb.x)];
+                if (s.y <= 0.0) continue;
+                float dz = abs(s.z - ref_z) / max(ref_z, 0.1);
+                float w = s.y / (0.15 + dz);
+                local_sum += w * s.x;
+                local_w += w;
+            }
         }
-        stats.Store4(PROBE_AT, asuint(float4(sum / PROBE_N, 1.0)));
+        sky[LOCAL_AT + at.y * PX + at.x] = local_w > 0.0 ? float4(local_sum / local_w, 1.0, 0.0, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
+    }
+    // Group (0, 0) computes the 8 elevation bands (and sky probe if `fresh > 0`)
+    // in parallel across its 64 threads (uniform control flow for the group).
+    if (gid.x == 0u && gid.y == 0u) {
+        float lo = 1.0, hi = -1.0;
+        for (uint i = gi; i < CELLS; i += 64u) {
+            float y = normalize(cells[CELLS + 1 + i].xyz + float3(0, 0, 1e-6)).y;
+            lo = min(lo, y);
+            hi = max(hi, y);
+        }
+        gs_lo[gi] = lo;
+        gs_hi[gi] = hi;
+        if (gi < BANDS) {
+            gs_bcnt[gi] = 0u;
+            gs_bclr[gi] = 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (gi < s) {
+                gs_lo[gi] = min(gs_lo[gi], gs_lo[gi + s]);
+                gs_hi[gi] = max(gs_hi[gi], gs_hi[gi + s]);
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        float low = gs_lo[0], high = gs_hi[0];
+        float tall = max(high - low, 1e-4) / BANDS;
+        for (uint j = gi; j < CELLS; j += 64u) {
+            float4 c = cells[CELLS + 1 + j];
+            float y = normalize(c.xyz + float3(0, 0, 1e-6)).y;
+            uint b = min(uint((y - low) / tall), BANDS - 1u);
+            uint ig;
+            InterlockedAdd(gs_bcnt[b], 1u, ig);
+            if (c.z > 900.0) InterlockedAdd(gs_bclr[b], 1u, ig);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (gi < BANDS) {
+            float counted = float(gs_bcnt[gi]);
+            float clear = float(gs_bclr[gi]);
+            sky[PX * PY + gi] = float4(counted > 0.0 ? clear / counted : -1.0, counted, low, high);
+        }
+        if (fresh > 0.0) {
+            if (gi < BINS) gs_pbins[gi] = 0u;
+            GroupMemoryBarrierWithGroupSync();
+            float3 samples[4];
+            for (uint k = 0u; k < 4u; k++) {
+                float3 sc = probe_at(gi + k * 64u);
+                samples[k] = sc;
+                uint ig;
+                InterlockedAdd(gs_pbins[octave(dot(sc, LUMA))], 1u, ig);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (gi == 0u) {
+                uint bins[BINS];
+                for (uint o = 0u; o < BINS; o++) bins[o] = gs_pbins[o];
+                gs_ptop = 8.0 * max(quantile(bins, 0.5), 1e-6);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            float top = gs_ptop;
+            float3 psum = 0;
+            for (uint k = 0u; k < 4u; k++) {
+                float3 sc = samples[k];
+                float l = dot(sc, LUMA);
+                psum += l > top ? sc * (top / l) : sc;
+            }
+            gs_psum[gi] = psum;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (gi < s) gs_psum[gi] += gs_psum[gi + s];
+                GroupMemoryBarrierWithGroupSync();
+            }
+            if (gi == 0u) {
+                stats.Store4(PROBE_AT, asuint(float4(gs_psum[0] / PROBE_N, 1.0)));
+            }
+        }
     }
 }
 
-// Standalone 1-thread sky probe sampler run after `CS_RayMiss` (which binds
-// `SKY_PROBE` at `(0, 832)` in its own table; the reflection resolves do not).
+// Parallel 64-thread sky probe sampler run after `CS_RayMiss` (4 cached
+// cube fetches per lane instead of 512 serial fetches on 1 thread).
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void sample_probe() {
-    float4 found = 0;
-    if (fresh > 0.0) {
-        uint bins[BINS];
-        for (uint o = 0; o < BINS; o++) bins[o] = 0;
-        for (uint i = 0; i < PROBE_N; i++) bins[octave(dot(probe_at(i), LUMA))] += 1;
-        float top = 8.0 * max(quantile(bins, 0.5), 1e-6);
-        float3 sum = 0;
-        for (uint j = 0; j < PROBE_N; j++) {
-            float3 c = probe_at(j);
-            float l = dot(c, LUMA);
-            sum += l > top ? c * (top / l) : c;
-        }
-        found = float4(sum / PROBE_N, 1.0);
+[numthreads(64, 1, 1)]
+void sample_probe(uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.x;
+    if (fresh <= 0.0) {
+        if (tid == 0u) stats.Store4(PROBE_AT, asuint(float4(0, 0, 0, 0)));
+        return;
     }
-    stats.Store4(PROBE_AT, asuint(found));
+    if (tid < BINS) gs_pbins[tid] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    float3 samples[4];
+    for (uint k = 0u; k < 4u; k++) {
+        float3 sc = probe_at(tid + k * 64u);
+        samples[k] = sc;
+        uint ig;
+        InterlockedAdd(gs_pbins[octave(dot(sc, LUMA))], 1u, ig);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0u) {
+        uint bins[BINS];
+        for (uint o = 0u; o < BINS; o++) bins[o] = gs_pbins[o];
+        gs_ptop = 8.0 * max(quantile(bins, 0.5), 1e-6);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float top = gs_ptop;
+    float3 psum = 0;
+    for (uint k = 0u; k < 4u; k++) {
+        float3 sc = samples[k];
+        float l = dot(sc, LUMA);
+        psum += l > top ? sc * (top / l) : sc;
+    }
+    gs_psum[tid] = psum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) gs_psum[tid] += gs_psum[tid + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0u) {
+        stats.Store4(PROBE_AT, asuint(float4(gs_psum[0] / PROBE_N, 1.0)));
+    }
 }
 #endif
 
@@ -1541,33 +1771,51 @@ void sample_probe() {
 // than `most` times the light the estimate has for the reflected direction,
 // except where the sky is seen that way; `air` (`least`) times it at least.
 RWTexture2D<uint> light : register(u0);
+groupshared float4 gs_mbands[BANDS];
+groupshared float gs_msky_open;
+groupshared float gs_mglobal_open;
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void mirror(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
+void mirror(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi < BANDS) gs_mbands[gi] = sky[PX * PY + gi];
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u) {
+        float clear = 0, counted = 0;
+        for (uint k = 0u; k < BANDS; k++) {
+            float4 band = gs_mbands[k];
+            clear += max(band.x, 0.0) * band.y;
+            counted += band.y;
+        }
+        gs_msky_open = smoothstep(0.03, 0.15, clear / max(counted, 1.0));
+        float gt = title_light();
+        float gl = sky_lit_of(gt);
+        float go = 0.0;
+        if (constant >= 0.0) go = max(go, gl * gs_msky_open);
+        if (constant > -1.5) go = max(go, gl * outdoors_of(gt));
+        gs_mglobal_open = go;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // Global-gate outdoor fast path: entire workgroup exits before any depth
+    // or texture reads.
+    if (probe == 0u && air <= 0.0 && gs_mglobal_open >= 1.0) return;
     if (at.x >= width || at.y >= height) return;
+    float2 size = float2(width, height);
     int2 p = int2(at.xy);
-    float3 c;
-    float3 n = normal_at(p, size, c);
-    // For opaque surfaces `c.z > 900` is the sky itself; for transparent
-    // surfaces (`jump > 0`: glass/water reading opaque depth) it is a window or
-    // doorway behind the pane, which still needs indoor sky-probe clamping.
+    float3 c = seen(p, size);
+    // For opaque surfaces `c.z > 900` is the sky itself (checked before loading
+    // 4 neighbor depths); for transparent surfaces (`jump > 0`: glass/water
+    // reading opaque depth) it is a window or doorway behind the pane, which
+    // still needs indoor sky-probe clamping.
     if (c.z > 900.0) {
         if (jump <= 0.0) return;
         float3 was_bg = unpack(light[p]);
         if (corrupt_rgb(was_bg)) { light[p] = 0; return; }
         float has_bg = energy(was_bg);
         if (has_bg <= 0.0) return;
-        float clear_bg = 0, counted_bg = 0;
-        for (uint kb = 0; kb < BANDS; kb++) {
-            float4 band_bg = sky[PX * PY + kb];
-            clear_bg += max(band_bg.x, 0.0) * band_bg.y;
-            counted_bg += band_bg.y;
-        }
         float pt_bg = title_light();
         float lit_bg = sky_lit_of(pt_bg);
         float open_bg = 0.0;
-        if (constant >= 0.0) open_bg = max(open_bg, lit_bg * smoothstep(0.03, 0.15, clear_bg / max(counted_bg, 1.0)));
+        if (constant >= 0.0) open_bg = max(open_bg, lit_bg * gs_msky_open);
         if (constant > -1.5) open_bg = max(open_bg, lit_bg * outdoors_of(pt_bg));
         float3 room_bg = cells[CELLS].rgb * level;
         float cap_bg = most * max(dot(room_bg, LUMA), pt_bg);
@@ -1584,21 +1832,12 @@ void mirror(uint3 at : SV_DispatchThreadID) {
         }
         return;
     }
-    float3 r = reflect(normalize(c), n);
     uint q[4];
     float w[4];
     around(p, size, c.z, noise_at(p), q, w);
-    float4 sr = 0, sg = 0, sb = 0, so = 0;
-    float sum = 0;
     float local_sum = 0, local_w = 0;
-    for (int k = 0; k < 4; k++) {
-        uint at0 = q[k] * 3;
-        sr += w[k] * points[at0];
-        sg += w[k] * points[at0 + 1];
-        sb += w[k] * points[at0 + 2];
-        so += w[k] * sky[q[k]];
-        sum += w[k];
-        if (probe != 0) {
+    if (probe != 0u) {
+        for (int k = 0; k < 4; k++) {
             float4 lt = sky[LOCAL_AT + q[k]];
             if (lt.y > 0.0) {
                 local_sum += w[k] * lt.x;
@@ -1606,48 +1845,59 @@ void mirror(uint3 at : SV_DispatchThreadID) {
             }
         }
     }
+    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    float lit = sky_lit_of(place_title);
+    float view_open = 0.0;
+    if (constant >= 0.0) view_open = max(view_open, lit * gs_msky_open);
+    if (constant > -1.5) view_open = max(view_open, lit * outdoors_of(place_title));
+    // Local-gate outdoor fast path: skip neighbor depths, SH, unpack, and write.
+    if (view_open >= 1.0 && air <= 0.0) return;
+
+    float3 l = seen(p + int2(-1, 0), size), r_nb = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d_nb = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r_nb.z - c.z) ? c - l : r_nb - c;
+    float3 dy = abs(u.z - c.z) < abs(d_nb.z - c.z) ? c - u : d_nb - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+    float3 r = reflect(normalize(c), n);
+
+    float4 sr = 0, sg = 0, sb = 0, so = 0;
+    float sum = 0;
+    for (int k = 0; k < 4; k++) {
+        uint at0 = q[k] * 3;
+        sr += w[k] * points[at0];
+        sg += w[k] * points[at0 + 1];
+        sb += w[k] * points[at0 + 2];
+        so += w[k] * sky[q[k]];
+        sum += w[k];
+    }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 1.5 * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all) * level;
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
-    float lit = sky_lit_of(place_title);
     // Where the sky is seen that way: by the points around (gated indoors by
     // projective depth occlusion) for directions into the picture, and by the
     // view's bands of height (only outdoors: indoors behind the camera is a
     // wall, not the sky) for those back towards the eye.
     float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum)
         * lerp(ray_sky_gate(c, r, size), 1.0, lit);
-    float4 lowest = sky[PX * PY];
+    float4 lowest = gs_mbands[0];
     float b = saturate((r.y - lowest.z) / max(lowest.w - lowest.z, 1e-4)) * BANDS - 0.5;
     uint b0 = uint(clamp(floor(b), 0.0, BANDS - 1.0)), b1 = min(b0 + 1, BANDS - 1);
-    float s0 = sky[PX * PY + b0].x, s1 = sky[PX * PY + b1].x;
+    float s0 = gs_mbands[b0].x, s1 = gs_mbands[b1].x;
     s0 = s0 < 0.0 ? max(s1, 0.0) : s0;
     s1 = s1 < 0.0 ? s0 : s1;
     float far_open = lit * lerp(s0, s1, saturate(b - float(b0)));
-    float open = lerp(far_open, near_open, saturate(r.z * 2.0));
-    // Out of doors (sky in more than a few hundredths of the view) the
-    // title's own stays: its sky probe is what is seen there more or less,
-    // and what lies behind the eye is not known. Indoors (no sky, or a
-    // little through windows) the bound holds.
-    float clear = 0, counted = 0;
-    for (uint k = 0; k < BANDS; k++) {
-        float4 band = sky[PX * PY + k];
-        clear += max(band.x, 0.0) * band.y;
-        counted += band.y;
-    }
-    // (constant below 0: not so, for the frame replayer's comparisons: as
-    // when looking down at the road, no sky in the view.)
-    if (constant >= 0.0) open = max(open, lit * smoothstep(0.03, 0.15, clear / max(counted, 1.0)));
-    // Out of doors by the title's own light too, which does not go when the
-    // sky leaves the view (constant -2: not so either, to see what the bound
-    // does indoors).
-    if (constant > -1.5) open = max(open, lit * outdoors_of(place_title));
+    float open = max(lerp(far_open, near_open, saturate(r.z * 2.0)), view_open);
+    if (open >= 1.0 && air <= 0.0) return;
+
     float3 was = unpack(light[p]);
-    if (corrupt_rgb(was)) was = 0.0;
+    bool is_bad = corrupt_rgb(was);
+    if (is_bad) was = 0.0;
     float has = energy(was);
     // No less than `most` times this place's title light either.
     float cap = most * max(dot(found, LUMA), place_title);
     float top = sky_top(cap, has, open, lit);
+    bool modified = is_bad;
     if (has > top) {
         float scale = top / max(has, 1e-6);
         was *= scale;
@@ -1659,9 +1909,18 @@ void mirror(uint3 at : SV_DispatchThreadID) {
             float3 room_tint = found * (top / fl);
             was = lerp(was, room_tint, smoothstep(0.45, 0.1, scale));
         }
+        modified = true;
     }
-    if (air > 0.0) was = max(was, air * found);
-    light[p] = pack(was);
+    if (air > 0.0) {
+        float3 floor_v = air * found;
+        if (any(floor_v > was)) {
+            was = max(was, floor_v);
+            modified = true;
+        }
+    }
+    if (modified) {
+        light[p] = pack(was);
+    }
 }
 #endif
 "#;
@@ -1940,41 +2199,52 @@ float ray_sky_gate(float3 c, float3 r, float2 size) {
 // R9G9B9E5) so previous frames' `raise` output in the temporal history cannot
 // contaminate `TITLE_AT` or `LOCAL_RAW` indoors.
 Texture2D<float3> raw_light : register(t1);
+groupshared uint gs_rbins[BINS];
 
 uint octave(float l) {
     return l < exp2(-16.0) ? 0u : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
 }
 
 [RootSignature(RS_EXT)]
-[numthreads(8, 2, 1)]
-void tally_raw(uint3 at : SV_DispatchThreadID) {
-    if (at.x >= PX || at.y >= PY) return;
+[numthreads(8, 8, 1)]
+void tally_raw(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi < BINS) gs_rbins[gi] = 0u;
+    GroupMemoryBarrierWithGroupSync();
     uint rw, rh;
     raw_light.GetDimensions(rw, rh);
-    if (rw == 0u || rh == 0u) return;
-    float2 size = float2(width, height);
-    float2 rsize = float2(rw, rh);
-    float lsum = 0.0, lmax = 0.0, zsum = 0.0;
-    uint valid = 0u;
-    for (uint k = 0u; k < 4u; k++) {
-        float2 uv = (float2(at.xy) + float2(k & 1u, k >> 1u) * 0.5 + 0.25) / float2(PX, PY);
-        int2 p = int2(uv * size);
-        int2 rp = int2(uv * rsize);
-        float z = seen(p, size).z;
-        if (z > 900.0) continue;
-        float3 c = max(raw_light.Load(int3(clamp(rp, int2(0, 0), int2(rsize) - 1), 0)), 0.0);
-        if (corrupt_rgb(c)) continue;
-        float l = dot(c, LUMA);
-        lsum += l;
-        lmax = max(lmax, l);
-        zsum += z;
-        valid += 1u;
-        uint ignored;
-        stats.InterlockedAdd(TALLY + 4u * octave(l), 1u, ignored);
+    if (at.x < PX && at.y < PY && rw > 0u && rh > 0u) {
+        float2 size = float2(width, height);
+        float2 rsize = float2(rw, rh);
+        float lsum = 0.0, lmax = 0.0, zsum = 0.0;
+        uint valid = 0u;
+        for (uint k = 0u; k < 4u; k++) {
+            float2 uv = (float2(at.xy) + float2(k & 1u, k >> 1u) * 0.5 + 0.25) / float2(PX, PY);
+            int2 p = int2(uv * size);
+            int2 rp = int2(uv * rsize);
+            float z = seen(p, size).z;
+            if (z > 900.0) continue;
+            float3 c = max(raw_light.Load(int3(clamp(rp, int2(0, 0), int2(rsize) - 1), 0)), 0.0);
+            if (corrupt_rgb(c)) continue;
+            float l = dot(c, LUMA);
+            lsum += l;
+            lmax = max(lmax, l);
+            zsum += z;
+            valid += 1u;
+            uint ignored;
+            InterlockedAdd(gs_rbins[octave(l)], 1u, ignored);
+        }
+        float local_l = valid >= 3u ? (lsum - lmax) / float(valid - 1u) : (valid > 0u ? lsum / float(valid) : 0.0);
+        float local_z = valid > 0u ? zsum / float(valid) : 1000.0;
+        sky[LOCAL_RAW + at.y * PX + at.x] = float4(local_l, float(valid), local_z, 0.0);
     }
-    float local_l = valid >= 3u ? (lsum - lmax) / float(valid - 1u) : (valid > 0u ? lsum / float(valid) : 0.0);
-    float local_z = valid > 0u ? zsum / float(valid) : 1000.0;
-    sky[LOCAL_RAW + at.y * PX + at.x] = float4(local_l, float(valid), local_z, 0.0);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < BINS) {
+        uint cnt = gs_rbins[gi];
+        if (cnt > 0u) {
+            uint ignored;
+            stats.InterlockedAdd(TALLY + 4u * gi, cnt, ignored);
+        }
+    }
 }
 #endif
 
@@ -1985,10 +2255,31 @@ void tally_raw(uint3 at : SV_DispatchThreadID) {
 Texture2D<uint> ray_meta : register(t1);
 ByteAddressBuffer view_buf : register(t2);
 RWTexture2D<float3> ray_out : register(u0);
+groupshared CamFrame gs_rcf;
+groupshared float4 gs_rbands[BANDS];
+groupshared float gs_rsky_open;
+groupshared float gs_rglobal_open;
 
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
-void bound_raymiss(uint3 at : SV_DispatchThreadID) {
+void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi < BANDS) gs_rbands[gi] = sky[PX * PY + gi];
+    if (gi == 0u) gs_rcf = decode_view288(view_buf);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u) {
+        float clear = 0, counted = 0;
+        for (uint band = 0u; band < BANDS; band++) {
+            float4 bd = gs_rbands[band];
+            clear += max(bd.x, 0.0) * bd.y;
+            counted += bd.y;
+        }
+        gs_rsky_open = smoothstep(0.03, 0.15, clear / max(counted, 1.0));
+        float gt = title_light();
+        float gl = sky_lit_of(gt);
+        gs_rglobal_open = max(gl * gs_rsky_open, gl * outdoors_of(gt));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (probe == 0u && air <= 0.0 && gs_rglobal_open >= 1.0) return;
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
     uint packed = ray_meta.Load(int3(p, 0));
@@ -2029,6 +2320,24 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID) {
         return;
     }
 
+    uint q[4];
+    float w[4];
+    around(p, size, c.z, noise_at(p), q, w);
+    float local_sum = 0, local_w = 0;
+    if (probe != 0u) {
+        for (int k = 0; k < 4; k++) {
+            float4 lt = sky[LOCAL_AT + q[k]];
+            if (lt.y > 0.0) {
+                local_sum += w[k] * lt.x;
+                local_w += w[k];
+            }
+        }
+    }
+    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    float lit = sky_lit_of(place_title);
+    float view_open = max(lit * gs_rsky_open, lit * outdoors_of(place_title));
+    if (view_open >= 1.0 && air <= 0.0) return;
+
     // Unpack CS_RayMiss's exact 12+12-bit octahedral world ray direction.
     float ox = float(packed & 0xfffu) * (2.0 / 4095.0) - 1.0;
     float oy = float((packed >> 12) & 0xfffu) * (2.0 / 4095.0) - 1.0;
@@ -2038,17 +2347,13 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID) {
     oy += (oy >= 0.0) ? -t : t;
     float3 world_dir = normalize(float3(ox, oy, oz));
 
-    CamFrame cf = decode_view288(view_buf);
+    CamFrame cf = gs_rcf;
     float3 r = cf.valid
         ? normalize(float3(dot(world_dir, cf.right), dot(world_dir, cf.up), dot(world_dir, cf.forward)))
         : normalize(c);
 
-    uint q[4];
-    float w[4];
-    around(p, size, c.z, noise_at(p), q, w);
     float4 sr = 0, sg = 0, sb = 0, so = 0;
     float sum = 0;
-    float local_sum = 0, local_w = 0;
     for (int k = 0; k < 4; k++) {
         uint at0 = q[k] * 3;
         sr += w[k] * points[at0];
@@ -2056,45 +2361,30 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID) {
         sb += w[k] * points[at0 + 2];
         so += w[k] * sky[q[k]];
         sum += w[k];
-        if (probe != 0) {
-            float4 lt = sky[LOCAL_AT + q[k]];
-            if (lt.y > 0.0) {
-                local_sum += w[k] * lt.x;
-                local_w += w[k];
-            }
-        }
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 1.5 * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all) * level;
 
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
-    float lit = sky_lit_of(place_title);
     float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum)
         * lerp(ray_sky_gate(c, r, size), 1.0, lit);
-    float4 lowest = sky[PX * PY];
+    float4 lowest = gs_rbands[0];
     float b = saturate((r.y - lowest.z) / max(lowest.w - lowest.z, 1e-4)) * BANDS - 0.5;
     uint b0 = uint(clamp(floor(b), 0.0, BANDS - 1.0)), b1 = min(b0 + 1, BANDS - 1);
-    float s0 = sky[PX * PY + b0].x, s1 = sky[PX * PY + b1].x;
+    float s0 = gs_rbands[b0].x, s1 = gs_rbands[b1].x;
     s0 = s0 < 0.0 ? max(s1, 0.0) : s0;
     s1 = s1 < 0.0 ? s0 : s1;
     float far_open = lit * lerp(s0, s1, saturate(b - float(b0)));
-    float open = lerp(far_open, near_open, saturate(r.z * 2.0));
+    float open = max(lerp(far_open, near_open, saturate(r.z * 2.0)), view_open);
+    if (open >= 1.0 && air <= 0.0) return;
 
-    float clear = 0, counted = 0;
-    for (uint band = 0; band < BANDS; band++) {
-        float4 bd = sky[PX * PY + band];
-        clear += max(bd.x, 0.0) * bd.y;
-        counted += bd.y;
-    }
-    open = max(open, lit * smoothstep(0.03, 0.15, clear / max(counted, 1.0)));
-    open = max(open, lit * outdoors_of(place_title));
-
-    float3 was = max(ray_out[p], 0.0);
-    if (corrupt_rgb(was)) was = 0.0;
+    float3 raw_was = ray_out[p];
+    bool bad = corrupt_rgb(raw_was) || any(raw_was < 0.0);
+    float3 was = bad ? float3(0, 0, 0) : raw_was;
     float has = energy(was);
     float cap = most * max(dot(found, LUMA), place_title);
     float top = sky_top(cap, has, open, lit);
+    bool modified = bad;
     if (has > top) {
         float scale = top / max(has, 1e-6);
         was *= scale;
@@ -2103,9 +2393,18 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID) {
             float3 room_tint = found * (top / fl);
             was = lerp(was, room_tint, smoothstep(0.45, 0.1, scale));
         }
+        modified = true;
     }
-    if (air > 0.0) was = max(was, air * found);
-    ray_out[p] = was;
+    if (air > 0.0) {
+        float3 floor_v = air * found;
+        if (any(floor_v > was)) {
+            was = max(was, floor_v);
+            modified = true;
+        }
+    }
+    if (modified) {
+        ray_out[p] = was;
+    }
 }
 #endif
 
@@ -2199,6 +2498,7 @@ ByteAddressBuffer light_list : register(t0);
 ByteAddressBuffer light_colors : register(t1);
 ByteAddressBuffer view_buf : register(t2);
 groupshared uint gs_count;
+groupshared CamFrame gs_lcf;
 groupshared float4 gs_pos[MAX_LIGHTS];
 groupshared float4 gs_col[MAX_LIGHTS];
 
@@ -2206,10 +2506,13 @@ groupshared float4 gs_col[MAX_LIGHTS];
 [numthreads(64, 1, 1)]
 void gather_lights(uint3 gtid : SV_GroupThreadID) {
     uint tid = gtid.x;
-    if (tid == 0u) gs_count = 0u;
+    if (tid == 0u) {
+        gs_count = 0u;
+        gs_lcf = decode_view288(view_buf);
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    CamFrame cf = decode_view288(view_buf);
+    CamFrame cf = gs_lcf;
     if (cf.valid) {
         for (uint idx = tid; idx < 384u; idx += 64u) {
             uint base = idx * 512u;
@@ -2278,12 +2581,25 @@ void gather_lights(uint3 gtid : SV_GroupThreadID) {
 // Rank 8: add the gathered off-screen local lights into the 160x90 spherical
 // harmonic `points` right after `gather`, bounded relative to room luma to
 // limit wall-leak.
+groupshared uint gs_nlights;
+groupshared float4 gs_alp[MAX_LIGHTS];
+groupshared float4 gs_alc[MAX_LIGHTS];
 [RootSignature(RS_EXT)]
-[numthreads(8, 2, 1)]
-void add_lights(uint3 at : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void add_lights(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0u) {
+        gs_nlights = level > 0.0 ? min(extra.Load(76u), MAX_LIGHTS) : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint n = gs_nlights;
+    if (n == 0u) return;
+    if (gi < n) {
+        uint off = EXTRA_LIGHTS + gi * 32u;
+        gs_alp[gi] = asfloat(extra.Load4(off));
+        gs_alc[gi] = asfloat(extra.Load4(off + 16u));
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (at.x >= PX || at.y >= PY) return;
-    uint n = min(extra.Load(76u), MAX_LIGHTS);
-    if (n == 0u || level <= 0.0) return;
 
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
@@ -2292,16 +2608,15 @@ void add_lights(uint3 at : SV_DispatchThreadID) {
     float3 add_rgb = 0;
     float3 add_r = 0, add_g = 0, add_b = 0;
     for (uint i = 0u; i < n; i++) {
-        uint off = EXTRA_LIGHTS + i * 32u;
-        float4 lp = asfloat(extra.Load4(off));
-        float4 lc = asfloat(extra.Load4(off + 16u));
+        float4 lp = gs_alp[i];
+        float4 lc = gs_alc[i];
         float3 d = lp.xyz - p;
         float dd = dot(d, d);
         float fall = saturate(1.0 - dd * lc.w);
         fall *= fall;
         if (fall <= 1e-4) continue;
         float atten = fall / (1.0 + dd * 0.5);
-        float3 dir = d / sqrt(dd + 0.25);
+        float3 dir = d * rsqrt(dd + 0.25);
         float3 contrib = lc.rgb * atten;
         add_rgb += contrib;
         add_r += contrib.r * dir;
@@ -2508,6 +2823,8 @@ void collide_particles(uint3 at : SV_DispatchThreadID) {
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+/// Group dimensions for the 160x90 points passes (`[numthreads(8, 8, 1)]`).
+pub(crate) const POINTS_GROUPS: [u32; 3] = [160u32.div_ceil(8), 90u32.div_ceil(8), 1];
 /// Bytes of the points' sky shares and per-point local title light (raw +
 /// smoothed, `PX * PY * 3 + BANDS` float4s).
 pub(crate) const SKY_BYTES: u64 = (160 * 90 * 3 + 8) * 16;
@@ -2532,7 +2849,8 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     alpha: ID3D12PipelineState,
-    sky: ID3D12PipelineState,
+    sky_bands: ID3D12PipelineState,
+    sky_local: ID3D12PipelineState,
     probe: ID3D12PipelineState,
     mirror: ID3D12PipelineState,
     raymiss: ID3D12PipelineState,
@@ -2686,7 +3004,7 @@ pub(crate) fn reflect_words_gated(
 }
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
-    let (root, [keep, mean, place, gather, tally, typical, raise, air, alpha, sky, probe, mirror]) = pipelines(device, [
+    let (root, [keep, mean, place, gather, tally, typical, raise, air, alpha, sky_bands, sky_local, probe, mirror]) = pipelines(device, [
         ("KEEP", s!("keep")),
         ("KEEP", s!("mean")),
         ("PLACE", s!("place")),
@@ -2696,7 +3014,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         ("RAISE", s!("raise")),
         ("AIR", s!("clear_air")),
         ("ALPHA", s!("bound_alpha")),
-        ("SKY", s!("sky_share")),
+        ("SKY", s!("sky_bands")),
+        ("SKY", s!("sky_local")),
         ("SKY", s!("sample_probe")),
         ("MIRROR", s!("mirror")),
     ])?;
@@ -2728,7 +3047,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         alpha,
-        sky,
+        sky_bands,
+        sky_local,
         probe,
         mirror,
         raymiss,
@@ -2769,10 +3089,42 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
     pass().map(|p| (p.stats.clone(), p.cells.clone()))
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
+fn uav_barrier(list: &crate::host::rec::Rec) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
+    unsafe { list.barriers(&[barrier]) };
+}
+
+fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
+    if resources.is_empty() {
+        return;
+    }
+    let mut barriers = [const {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        }
+    }; 5];
+    let n = resources.len().min(barriers.len());
+    for (dst, &res) in barriers[..n].iter_mut().zip(resources[..n].iter()) {
+        // SAFETY: `res` is a `'static` Pass resource kept alive on `list` via `list.keep`;
+        // `ManuallyDrop` borrows the COM pointer without releasing it.
+        let p = unsafe { std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(res) };
+        *dst = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(p)),
+                }),
+            },
+        };
+    }
+    // SAFETY: an open list; every resource is alive for the list's lifetime.
+    unsafe { list.barriers(&barriers[..n]) };
 }
 
 /// Whether the light of a frame has been kept: the estimate has something
@@ -2917,44 +3269,47 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let local_gate = crate::live::AMBIENT_LOCAL_GATE.get();
     let l = &list.list;
     // Helper to bind the shared root UAVs (u1..u5) of `pass.ext_root`.
+    // Uses `l.quiet()` so held barriers stay coalesced until the next `Dispatch`.
     // SAFETY: called inside the unsafe block below with an open list.
     let bind_ext = |words: &[u32; 16],
                     t0: D3D12_GPU_DESCRIPTOR_HANDLE,
                     t1: D3D12_GPU_DESCRIPTOR_HANDLE,
                     t2: D3D12_GPU_DESCRIPTOR_HANDLE,
                     u0: D3D12_GPU_DESCRIPTOR_HANDLE| unsafe {
-        l.SetComputeRootSignature(&pass.ext_root);
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, t0);
-        l.SetComputeRootDescriptorTable(2, t1);
-        l.SetComputeRootDescriptorTable(3, t2);
-        l.SetComputeRootDescriptorTable(4, u0);
-        l.SetComputeRootUnorderedAccessView(5, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(6, pass.points.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(7, pass.stats.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(8, pass.skies.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(9, pass.extra.GetGPUVirtualAddress());
+        let s = l.quiet();
+        s.SetComputeRootSignature(&pass.ext_root);
+        s.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        s.SetComputeRootDescriptorTable(1, t0);
+        s.SetComputeRootDescriptorTable(2, t1);
+        s.SetComputeRootDescriptorTable(3, t2);
+        s.SetComputeRootDescriptorTable(4, u0);
+        s.SetComputeRootUnorderedAccessView(5, pass.cells.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(6, pass.points.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(7, pass.stats.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(8, pass.skies.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(9, pass.extra.GetGPUVirtualAddress());
     };
-    let run = |pso: &ID3D12PipelineState, x, y, z| unsafe {
-        l.SetPipelineState(pso);
+    let dispatch = |pso: &ID3D12PipelineState, x, y, z| unsafe {
+        l.quiet().SetPipelineState(pso);
         l.Dispatch(x, y, z);
-        uav_barrier(l);
     };
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used its views, so their resources are in the states
     // these views need; internal buffers are kept alive by `list.keep`.
     unsafe {
-        uav_barrier(l);
         match role {
             Role::RayMiss => {
+                // `sample_probe` only reads the sky probe SRV and writes `stats`,
+                // so it can overlap with the title's `CS_RayMiss` finishing `u0`.
                 if let Some(probe) = views.probe {
                     let mut pwords = [0u32; 15];
                     pwords[13] = if crate::live::REFLECT_SKYLIT.get() { 1.0f32 } else { 0.0 }.to_bits();
-                    l.SetComputeRootSignature(&pass.root);
-                    l.SetComputeRoot32BitConstants(0, 15, pwords.as_ptr().cast(), 0);
-                    l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
-                    l.SetComputeRootDescriptorTable(7, probe);
-                    run(&pass.probe, 1, 1, 1);
+                    let s = l.quiet();
+                    s.SetComputeRootSignature(&pass.root);
+                    s.SetComputeRoot32BitConstants(0, 15, pwords.as_ptr().cast(), 0);
+                    s.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+                    s.SetComputeRootDescriptorTable(7, probe);
+                    dispatch(&pass.probe, 1, 1, 1);
                 }
                 if raymiss > 0.0
                     && GATHERED.load(Ordering::Relaxed)
@@ -2976,8 +3331,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     );
                     let mut words = [0u32; 16];
                     words[..15].copy_from_slice(&base);
+                    // Wait for both `CS_RayMiss` (`u0`) and `sample_probe` (`stats`).
+                    uav_barrier(l);
                     bind_ext(&words, views.depth, meta, view_buf, views.image);
-                    run(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    dispatch(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    uav_barrier(l);
+                } else if views.probe.is_some() {
+                    uav_barriers(l, &[&pass.stats]);
                 }
                 return true;
             }
@@ -2989,47 +3349,55 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 words[6] = views.size[0];
                 words[7] = views.size[1];
+                uav_barrier(l);
                 bind_ext(&words, views.depth, views.depth, views.depth, views.image);
                 let pso = match views.format {
                     42 => &pass.secondary_u32,
                     26 => &pass.secondary_f32,
                     _ => &pass.secondary_f16,
                 };
-                run(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                dispatch(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                uav_barrier(l);
                 return true;
             }
             Role::Lights => {
+                // Only reads SRVs and writes `pass.extra` (never touches `u0`).
                 let words = [0u32; 16];
                 bind_ext(&words, views.depth, views.aux0.unwrap(), views.aux1.unwrap(), views.image);
-                run(&pass.lights, 1, 1, 1);
+                dispatch(&pass.lights, 1, 1, 1);
+                uav_barriers(l, &[&pass.extra]);
                 LIGHTS_READY.store(true, Ordering::Relaxed);
                 return true;
             }
             Role::Laser => {
                 let words = [0u32; 16];
+                uav_barrier(l);
                 bind_ext(&words, views.depth, views.aux0.unwrap(), views.depth, views.image);
-                run(&pass.laser, 12, 1, 1);
+                dispatch(&pass.laser, 12, 1, 1);
+                uav_barrier(l);
                 return true;
             }
             Role::Particle => {
                 let mut words = [0u32; 16];
                 words[15] = views.size[1]; // emitter_idx
                 let groups_x = if views.size[0] > 0 { views.size[0].min(1024) } else { 256 };
+                uav_barrier(l);
                 bind_ext(&words, views.depth, views.aux0.unwrap(), views.depth, views.image);
-                run(&pass.particle, groups_x, 1, 1);
+                dispatch(&pass.particle, groups_x, 1, 1);
+                uav_barrier(l);
                 return true;
             }
             _ => {}
         }
 
+        let reflect_skylit = crate::live::REFLECT_SKYLIT.get() && views.probe.is_some();
         let words = if let Role::Reflect(k) = role {
-            use crate::live::{REFLECT_LEAST, REFLECT_MOST, REFLECT_SKYLIT};
+            use crate::live::{REFLECT_LEAST, REFLECT_MOST};
             let share = match k.target {
                 ReflectTarget::Opaque => reflect,
                 ReflectTarget::Glass => glass,
                 ReflectTarget::Water => water,
             };
-            let skylit = REFLECT_SKYLIT.get() && views.probe.is_some();
             let mut words = reflect_words_gated(
                 share,
                 REFLECT_MOST.get().max(0.0),
@@ -3037,7 +3405,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 views.size,
                 camera,
                 1.0,
-                skylit,
+                reflect_skylit,
                 local_gate,
             );
             // Non-opaque targets (glass/water) read opaque depth, so `c.z > 900`
@@ -3065,48 +3433,57 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             words
         };
         let bind_main = || {
-            l.SetComputeRootSignature(&pass.root);
-            l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
-            l.SetComputeRootDescriptorTable(1, views.depth);
-            l.SetComputeRootDescriptorTable(2, views.image);
-            l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(6, pass.skies.GetGPUVirtualAddress());
+            let s = l.quiet();
+            s.SetComputeRootSignature(&pass.root);
+            s.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+            s.SetComputeRootDescriptorTable(1, views.depth);
+            s.SetComputeRootDescriptorTable(2, views.image);
+            s.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+            s.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+            s.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+            s.SetComputeRootUnorderedAccessView(6, pass.skies.GetGPUVirtualAddress());
             if role.is_reflect() {
-                l.SetComputeRootDescriptorTable(7, views.probe.unwrap_or(views.depth));
+                s.SetComputeRootDescriptorTable(7, views.probe.unwrap_or(views.depth));
             }
         };
-        bind_main();
         let [w, h] = [views.size[0].div_ceil(8), views.size[1].div_ceil(8)];
+        let [px, py, pz] = POINTS_GROUPS;
         match role {
             Role::RayMiss | Role::Secondary | Role::Lights | Role::Laser | Role::Particle => unreachable!(),
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                // `keep` reads title's `u0` radiance; neither pass writes `u0`.
+                uav_barrier(l);
+                bind_main();
+                dispatch(&pass.keep, 8, 9, 1);
+                uav_barriers(l, &[&pass.cells]);
+                dispatch(&pass.mean, 1, 1, 1);
+                uav_barriers(l, &[&pass.cells, &pass.stats]);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, w, h, views.slices.div_ceil(2)),
-            Role::Alpha => run(
-                &pass.alpha,
-                views.size[0].div_ceil(8),
-                views.size[1].div_ceil(4),
-                views.slices.div_ceil(2),
-            ),
+            Role::Air => {
+                uav_barrier(l);
+                bind_main();
+                dispatch(&pass.air, w, h, views.slices.div_ceil(2));
+                uav_barrier(l);
+            }
+            Role::Alpha => {
+                uav_barrier(l);
+                bind_main();
+                dispatch(
+                    &pass.alpha,
+                    views.size[0].div_ceil(8),
+                    views.size[1].div_ceil(4),
+                    views.slices.div_ceil(2),
+                );
+                uav_barrier(l);
+            }
             Role::Resolve { .. } => {
                 let do_estimate = (lit || any_extra) && constant == 0.0 && kept;
                 let use_raw_tally = do_estimate && views.aux0.is_some();
-                if do_estimate {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
-                    if !use_raw_tally {
-                        run(&pass.tally, 20, 45, 1);
-                        run(&pass.typical, 1, 1, 1);
-                    }
-                }
                 let do_add_lights = do_estimate && lights > 0.0 && LIGHTS_READY.load(Ordering::Relaxed);
                 let do_cache_depth = need_depth_cache && views.aux1.is_some();
-                if use_raw_tally || do_add_lights || do_cache_depth {
+                let do_raise = lit && (constant > 0.0 || kept);
+                let bind_ext_resolve = || {
                     let mut ewords = [0u32; 16];
                     ewords[..15].copy_from_slice(&words);
                     ewords[0] = lights.to_bits();
@@ -3117,42 +3494,111 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         views.aux1.unwrap_or(views.depth),
                         views.image,
                     );
-                    if use_raw_tally {
-                        run(&pass.tally_raw, 20, 45, 1);
+                };
+                // When `use_raw_tally` is true, none of Phase 1/2/3 touches `u0`,
+                // so they overlap with the title's resolve until `raise` needs `u0`.
+                let mut u0_synced = false;
+                if do_estimate && !use_raw_tally {
+                    uav_barrier(l);
+                    u0_synced = true;
+                }
+                bind_main();
+                // Phase 1: `place` (writes `cells`), `tally`/`tally_raw` (writes
+                // `skies[LOCAL_RAW..]` + `stats[TALLY..]`), and `cache_depth`
+                // (writes `extra[0..76]` + `extra[EXTRA_DEPTH..]`) are disjoint.
+                if do_estimate || do_cache_depth {
+                    if do_estimate {
+                        dispatch(&pass.place, 8, 9, 1);
+                        if !use_raw_tally {
+                            dispatch(&pass.tally, px, py, pz);
+                        }
                     }
-                    if do_add_lights {
-                        run(&pass.add_lights, 20, 45, 1);
+                    if use_raw_tally || do_cache_depth {
+                        bind_ext_resolve();
+                        if use_raw_tally {
+                            dispatch(&pass.tally_raw, px, py, pz);
+                        }
+                        if do_cache_depth {
+                            dispatch(&pass.cache_depth, CACHED_W.div_ceil(8), CACHED_H.div_ceil(8), 1);
+                            DEPTH_CACHED.store(true, Ordering::Relaxed);
+                        }
                     }
-                    if do_cache_depth {
-                        run(&pass.cache_depth, CACHED_W.div_ceil(8), CACHED_H.div_ceil(8), 1);
-                        DEPTH_CACHED.store(true, Ordering::Relaxed);
+                    match (do_estimate, do_cache_depth) {
+                        (true, true) => uav_barriers(l, &[&pass.cells, &pass.stats, &pass.skies, &pass.extra]),
+                        (true, false) => uav_barriers(l, &[&pass.cells, &pass.stats, &pass.skies]),
+                        (false, true) => uav_barriers(l, &[&pass.extra]),
+                        (false, false) => {}
                     }
-                    if use_raw_tally || lit {
+                    if (use_raw_tally || do_cache_depth) && (do_estimate || do_raise) {
                         bind_main();
                     }
-                    if use_raw_tally {
-                        run(&pass.typical, 1, 1, 1);
-                    }
                 }
+                // Phase 2: `gather` (writes `points` + `skies[0..PX*PY]`) and
+                // `typical` (reads/clears `stats[TALLY..]`, writes `stats[TITLE_AT]`)
+                // write disjoint regions and run concurrently.
                 if do_estimate {
+                    dispatch(&pass.gather, px, py, pz);
+                    dispatch(&pass.typical, 1, 1, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                     if let Ok(mut size) = GATHERED_SIZE.lock() {
                         *size = views.size;
                     }
+                    if do_add_lights {
+                        uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies]);
+                        bind_ext_resolve();
+                        dispatch(&pass.add_lights, px, py, pz);
+                        if do_raise {
+                            if !u0_synced {
+                                uav_barrier(l);
+                                u0_synced = true;
+                            } else {
+                                uav_barriers(l, &[&pass.points]);
+                            }
+                            bind_main();
+                        } else {
+                            uav_barriers(l, &[&pass.points]);
+                        }
+                    } else if do_raise && !u0_synced {
+                        uav_barrier(l);
+                        u0_synced = true;
+                    } else {
+                        uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies]);
+                    }
                 }
-                if lit && (constant > 0.0 || kept) {
-                    run(&pass.raise, w, h, 1);
+                if do_raise {
+                    if !u0_synced {
+                        uav_barrier(l);
+                    }
+                    dispatch(&pass.raise, w, h, 1);
+                    uav_barrier(l);
                 }
             }
             Role::Reflect(k) => {
                 if k.target == ReflectTarget::Opaque {
-                    run(&pass.sky, 20, 45, 1);
+                    // `gather` already populated `sky[0..PX*PY]`; only the 8
+                    // elevation bands, `LOCAL_AT` smoothing, and (if present)
+                    // sky probe remain, and none touches `u0`.
+                    bind_main();
+                    dispatch(&pass.sky_bands, 1, 1, 1);
+                    dispatch(&pass.sky_local, px, py, pz);
+                    if reflect_skylit {
+                        dispatch(&pass.probe, 1, 1, 1);
+                    }
                     SKY_READY.store(true, Ordering::Relaxed);
                     if reflect > 0.0 {
-                        run(&pass.mirror, w, h, 1);
+                        uav_barrier(l);
+                        dispatch(&pass.mirror, w, h, 1);
+                        uav_barrier(l);
+                    } else if reflect_skylit {
+                        uav_barriers(l, &[&pass.skies, &pass.stats]);
+                    } else {
+                        uav_barriers(l, &[&pass.skies]);
                     }
                 } else {
-                    run(&pass.mirror, w, h, 1);
+                    uav_barrier(l);
+                    bind_main();
+                    dispatch(&pass.mirror, w, h, 1);
+                    uav_barrier(l);
                 }
             }
         }
@@ -3338,6 +3784,8 @@ mod tests {
             ("AIR", s!("clear_air")),
             ("ALPHA", s!("bound_alpha")),
             ("SKY", s!("sky_share")),
+            ("SKY", s!("sky_bands")),
+            ("SKY", s!("sky_local")),
             ("SKY", s!("sample_probe")),
             ("MIRROR", s!("mirror")),
         ] {

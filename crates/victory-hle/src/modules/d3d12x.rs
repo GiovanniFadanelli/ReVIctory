@@ -81,6 +81,19 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     }
 }
 
+/// Current shader translation cache build key (hex), including active
+/// environment flags and host GPU capabilities.
+pub fn translation_key() -> String {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::translation_hex()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}
+
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).
