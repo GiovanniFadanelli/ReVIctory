@@ -191,7 +191,7 @@ if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
 } else {
-    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '16'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr3) {
@@ -207,7 +207,7 @@ if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
 if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
-    $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'

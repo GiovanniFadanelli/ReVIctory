@@ -107,7 +107,7 @@ struct Made {
 impl Made {
     const LOCKS: u32 = 14;
     /// Locks on lines of their own, at most (fewer for a heap of fewer slots).
-    const PADDED: u32 = 12;
+    const PADDED: u32 = 14;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();

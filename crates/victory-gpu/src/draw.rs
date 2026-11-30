@@ -4231,9 +4231,21 @@ impl State {
         let handle = |kind: ResourceType, at: (u8, u32)| self.table_handle(t, true, kind, at);
         match role {
             Role::RayMiss => {
+                let is_sky_cube = |p: &D3D12_RESOURCE_DESC| {
+                    p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && matches!(p.Format.0, 67 | 42)
+                        && p.DepthOrArraySize >= 6
+                };
                 let probe = entry(ResourceType::Srv, SKY_PROBE)
-                    .filter(|(p, _)| {
-                        p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && p.Format.0 == 67 && p.DepthOrArraySize == 6
+                    .filter(|(p, _)| is_sky_cube(p))
+                    .or_else(|| {
+                        t.used
+                            .iter()
+                            .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && u.slot <= 1)
+                            .find_map(|u| {
+                                self.table_view(t, true, ResourceType::Srv, (u.slot, u.table_offset_dwords))
+                                    .filter(|(p, _)| is_sky_cube(p) && p.Width == u64::from(p.Height) && p.Width >= 32)
+                            })
                     })
                     .map(|(_, h)| h);
                 let raymiss_views = (
@@ -4249,6 +4261,9 @@ impl State {
                     && (out_d.Width, out_d.Height) == (dep_d.Width, dep_d.Height)
                     && (out_d.Width, out_d.Height) == (meta_d.Width, meta_d.Height)
                 {
+                    if probe.is_none() {
+                        once!("no sky probe after CS_RayMiss (raymiss bound without probe)");
+                    }
                     let camera = crate::live::AMBIENT_CAMERA
                         .get()
                         .then(|| self.table_camera(t, VIEW_RAYMISS, false))
@@ -4427,13 +4442,20 @@ impl State {
             once!(?role, "no camera constants for the stand-in: using fallback 0.1 m / 0.45");
         }
         let raw_light = match role {
-            Role::Resolve { cb } => entry(ResourceType::Srv, if cb { RAW_LIGHT_CB } else { RAW_LIGHT })
-                .filter(|(d, _)| {
-                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                        && d.Format.0 == 67
-                        && (d.Width, d.Height) == (of.Width, of.Height)
-                })
-                .map(|(_, h)| h),
+            Role::Resolve { cb } => {
+                let found = entry(ResourceType::Srv, if cb { RAW_LIGHT_CB } else { RAW_LIGHT })
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && matches!(d.Format.0, 67 | 42)
+                            && d.Width >= 64
+                            && d.Height >= 64
+                    })
+                    .map(|(_, h)| h);
+                if found.is_none() {
+                    once!(cb, "no pre-temporal RAW_LIGHT SRV in resolve table: falling back to LIGHT");
+                }
+                found
+            }
             _ => None,
         };
         let view_buf = matches!(role, Role::Resolve { .. })
@@ -4512,8 +4534,19 @@ impl State {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return None;
         };
-        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
-            View::Shader(r, _) | View::Unordered(r, ..) => r,
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let (resource, view_desc) = match &view {
+            View::Shader(r, d) => (*r, *d),
+            View::Unordered(r, _, d) => (*r, *d),
+            View::Placed(false, ..) => match crate::descriptor::host::placed_texture(&view)? {
+                View::Shader(r, d) => (r, d),
+                _ => return None,
+            },
+            View::Placed(true, res, d) if res[0] != 1 => {
+                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                let tex = crate::resource::texture_at(address, res)?;
+                (tex as usize, d[..10].try_into().ok())
+            }
             _ => return None,
         };
         let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
@@ -4522,7 +4555,16 @@ impl State {
         };
         let host = crate::resource::host_resource(resource as This)?;
         // SAFETY: a live resource.
-        let desc = unsafe { host.GetDesc() };
+        let mut desc = unsafe { host.GetDesc() };
+        if let Some(vd) = view_desc {
+            let fmt = crate::resource::pc_format(vd[0]);
+            if fmt != 0 {
+                desc.Format.0 = fmt as i32;
+            }
+            if matches!(kind, ResourceType::Srv) && matches!(vd[1], 9 | 10) {
+                desc.DepthOrArraySize = desc.DepthOrArraySize.max(6);
+            }
+        }
         Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
     }
 

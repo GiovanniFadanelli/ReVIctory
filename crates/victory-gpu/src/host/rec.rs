@@ -62,7 +62,7 @@ pub(crate) fn more() -> bool {
         return on && self::on();
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    on() && *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS_MORE").is_some_and(|v| v == "1"))
+    on() && *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS_MORE").is_none_or(|v| v != "0"))
 }
 
 /// Barriers held. Their resources are borrowed: the list's states hold the

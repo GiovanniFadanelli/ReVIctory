@@ -24,7 +24,7 @@ const BASE: Set = &[
     ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
 ];
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
-const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
+const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "16"), ("VICTORY_UPLOAD_AHEAD", "1")];
 const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
@@ -33,7 +33,7 @@ const FAST: Set = &[
     ("VICTORY_PORT_JOURNAL", "1"),
     ("VICTORY_PORT_DESCRIPTORS", "1"),
     ("VICTORY_PORT_CONSTANTS", "1"),
-    ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
     ("VICTORY_UP_QUEUE", "1"),
     ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),

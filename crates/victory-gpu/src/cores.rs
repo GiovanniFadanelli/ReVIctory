@@ -176,7 +176,7 @@ fn lane_core() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_none_or(|v| v != "0"))
 }
 
 /// Whether the submitting thread and those it waits for run at a priority the

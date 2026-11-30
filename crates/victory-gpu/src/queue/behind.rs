@@ -1126,9 +1126,9 @@ fn borrow_on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_JOIN_BORROW").is_some_and(|v| v == "1");
+        let on = std::env::var_os("VICTORY_JOIN_BORROW").is_none_or(|v| v != "0");
         if on {
-            tracing::info!("a wait for a memory value takes in the other queue's parts already in the line that write it (VICTORY_JOIN_BORROW=1)");
+            tracing::info!("a wait for a memory value takes in the other queue's parts already in the line that write it (VICTORY_JOIN_BORROW)");
         }
         on
     })
