@@ -517,6 +517,24 @@ pub(crate) fn raymiss_reflect_at_start() -> f32 {
     reflect_parse(std::env::var("VICTORY_REFLECT_RAYMISS").ok().as_deref())
 }
 
+/// What says a view is out of doors for the reflections' bound
+/// (`VICTORY_REFLECT_OUTDOORS`, local): unset or `1`: sky in the view or the
+/// title's own light, as before; `0`: only the title's own light (indoors it
+/// leaves black), so that sky seen through a room's windows no longer counts
+/// the room as out of doors and its floors keep the bound (the sky's white,
+/// speckled "frost" on wooden floors of a sunlit living room, 2026-11-30);
+/// `-1`: never (the bound everywhere).
+fn reflect_outdoors() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_REFLECT_OUTDOORS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+    })
+}
+
 fn raymiss_reflect_level() -> f32 {
     if matches!(set(), Set::Estimate(_)) { crate::live::REFLECT_RAYMISS.get().max(0.0) } else { 0.0 }
 }
@@ -3457,7 +3475,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         REFLECT_LEAST.get().max(0.0),
                         views.size,
                         camera,
-                        1.0,
+                        reflect_outdoors(),
                         REFLECT_SKYLIT.get(),
                         local_gate,
                     );
@@ -3573,7 +3591,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 REFLECT_LEAST.get().max(0.0),
                 views.size,
                 camera,
-                1.0,
+                reflect_outdoors(),
                 reflect_skylit,
                 local_gate,
             );
