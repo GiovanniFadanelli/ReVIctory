@@ -27,6 +27,7 @@ const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
 const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "16"), ("VICTORY_UPLOAD_AHEAD", "1")];
 const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
+const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
 const FAST: Set = &[
     ("VICTORY_PORT_GUARD", "1"),
@@ -61,6 +62,7 @@ const GPU_OPT: Set = &[
     ("VICTORY_TARGET_BARRIERS", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
     ("VICTORY_LEGACY_MUL", "data"),
+    ("VICTORY_SUBMIT_PREP", "full"),
 ];
 const FAST_SOFT: Set =
     &[("VICTORY_INDIRECT_BATCH_WIDE", "1"), ("VICTORY_CLAMP_SCAN", "1"), ("VICTORY_JOIN_SEND", "1")];
@@ -95,7 +97,13 @@ pub(super) struct Choices {
     pub stream: bool,
     pub soft: bool,
     pub gpu_opt: bool,
+    /// `VICTORY_INPLACE`: 0 = off, 1 = windows, 2 = windows + title buffers.
+    pub inplace: u8,
+    /// Index of [`THREAD_PROFILES`] (`VICTORY_THIN_THREADS` / `VICTORY_WIDE_THREADS`).
+    pub threads: usize,
     pub log: bool,
+    /// Skip only the game's 4K startup intro movie (leaves in-game cutscenes intact).
+    pub skip_intro: bool,
     /// Shaders translated and used pipelines warmed before each start.
     pub prepare: bool,
     /// `NAME=value` settings with `;` between them, over all others.
@@ -124,6 +132,37 @@ pub(super) const CAPS: [(&str, &str); 7] = [
     ("8.333", "120 fps"),
     ("0.000", "Uncapped"),
 ];
+pub(super) const INPLACE_MODES: [&str; 3] = ["Off", "Windows (1)", "Windows + Buffers (2)"];
+/// Saved keys and display labels for the CPU-scaled worker thread stepper.
+pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
+    ("auto", "Auto"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("max", "Max"),
+];
+
+/// Logical CPU count used to auto-scale worker threads.
+pub(super) fn logical_cpus() -> usize {
+    std::thread::available_parallelism().map_or(16, usize::from)
+}
+
+/// CPU-scaled `(thin, wide)` worker thread counts for profile `idx` on `logical` CPUs.
+pub(super) fn threads_for(idx: usize, logical: usize) -> (usize, usize) {
+    let n = logical.max(2);
+    match idx {
+        1 => ((n * 3 / 8).clamp(2, 8), (n / 5).clamp(1, 4)),        // Low
+        2 => ((n / 2).clamp(3, 12), (n / 4).clamp(2, 6)),           // Medium
+        3 => ((n * 3 / 4).clamp(4, 16), (n * 3 / 8).clamp(2, 10)),  // High
+        4 => (n.clamp(4, 20), (n / 2).clamp(2, 12)),                // Max
+        _ => ((n * 3 / 4).clamp(4, 16), (n / 3).clamp(2, 10)),      // Auto
+    }
+}
+
+/// Effective `(thin, wide)` worker thread counts for profile index `idx` on this PC.
+pub(super) fn thread_counts(idx: usize) -> (usize, usize) {
+    threads_for(idx, logical_cpus())
+}
 
 impl Default for Choices {
     fn default() -> Self {
@@ -142,7 +181,10 @@ impl Default for Choices {
             stream: true,
             soft: true,
             gpu_opt: false,
+            inplace: 0,
+            threads: 0,
             log: true,
+            skip_intro: false,
             prepare: false,
             extra: String::new(),
         }
@@ -186,7 +228,16 @@ impl Choices {
         c.stream = on("stream", c.stream);
         c.soft = on("soft", c.soft);
         c.gpu_opt = on("gpu_opt", c.gpu_opt);
+        if let Some(v) = own.get("inplace").and_then(|v| v.parse::<u8>().ok()) {
+            c.inplace = v.min(2);
+        }
+        if let Some(key) = own.get("threads")
+            && let Some(pos) = THREAD_PROFILES.iter().position(|(k, _)| k == key)
+        {
+            c.threads = pos;
+        }
         c.log = on("log", c.log);
+        c.skip_intro = on("skip_intro", c.skip_intro);
         c.prepare = on("prepare", c.prepare);
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
@@ -202,6 +253,8 @@ impl Choices {
     /// The launcher's own file.
     pub(super) fn own(&self) -> String {
         let bit = |b: bool| if b { "1" } else { "0" };
+        let inplace = self.inplace.min(2).to_string();
+        let threads = THREAD_PROFILES.get(self.threads).map_or("auto", |(k, _)| *k);
         let all = [
             ("exe", self.exe.as_str()),
             ("output", OUTPUTS.get(self.output).map_or(OUTPUTS[0].0, |o| o.0)),
@@ -213,7 +266,10 @@ impl Choices {
             ("stream", bit(self.stream)),
             ("soft", bit(self.soft)),
             ("gpu_opt", bit(self.gpu_opt)),
+            ("inplace", inplace.as_str()),
+            ("threads", threads),
             ("log", bit(self.log)),
+            ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
             ("extra", self.extra.as_str()),
         ];
@@ -241,6 +297,9 @@ impl Choices {
         if self.borderless {
             put(BORDERLESS);
         }
+        if self.skip_intro {
+            put(SKIP_INTRO);
+        }
         if self.fast {
             put(FAST);
             if self.soft {
@@ -264,6 +323,14 @@ impl Choices {
             out.remove("VICTORY_CARD_BUFFERS_MIN_MB");
         }
         let mut set = |k: &str, v: &str| out.insert(k.to_owned(), v.to_owned());
+        if self.fast {
+            let (thin, wide) = thread_counts(self.threads);
+            set("VICTORY_THIN_THREADS", &thin.to_string());
+            set("VICTORY_WIDE_THREADS", &wide.to_string());
+        }
+        if self.inplace > 0 {
+            set("VICTORY_INPLACE", &self.inplace.min(2).to_string());
+        }
         if diagnostics {
             set(DRED, if self.fast { "faults" } else { "light" });
         }
@@ -322,7 +389,7 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
-            BASE, SAFE, NOT_SAFE, RAY_TRACING, BORDERLESS, FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, CBV, STREAM, SOFT, MEMORY,
+            BASE, SAFE, NOT_SAFE, RAY_TRACING, BORDERLESS, SKIP_INTRO, FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, CBV, STREAM, SOFT, MEMORY,
         ]
         .iter()
         .flat_map(|set| set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())))
@@ -349,7 +416,10 @@ mod tests {
             stream: false,
             soft: false,
             gpu_opt: true,
+            inplace: 2,
+            threads: 4,
             log: false,
+            skip_intro: true,
             prepare: true,
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
@@ -381,12 +451,33 @@ mod tests {
         assert_eq!(opt["VICTORY_TARGET_BARRIERS"], "1");
         assert_eq!(opt["VICTORY_CARD_BUFFERS_MIN_KB"], "256");
         assert_eq!(opt["VICTORY_LEGACY_MUL"], "data");
+        assert_eq!(opt["VICTORY_SUBMIT_PREP"], "full");
         assert!(!opt.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
         // Non-4K output sets VICTORY_OUTPUT alongside PC FSR + FrameGen.
         let qhd = Choices { fsr: 1, framegen: true, output: 1, ..Choices::default() }.settings(false);
         assert_eq!(qhd["VICTORY_FSR_4K"], "quality");
         assert_eq!(qhd["VICTORY_OUTPUT"], "2560x1440");
         assert!(!s.contains_key("VICTORY_OUTPUT"));
+        // In-place memory & CPU-scaled worker thread profiles.
+        assert!(!s.contains_key("VICTORY_INPLACE"));
+        let ip = Choices { inplace: 1, threads: 4, ..Choices::default() }.settings(false);
+        assert_eq!(ip["VICTORY_INPLACE"], "1");
+        let (max_thin, max_wide) = thread_counts(4);
+        assert_eq!(ip["VICTORY_THIN_THREADS"], max_thin.to_string());
+        assert_eq!(ip["VICTORY_WIDE_THREADS"], max_wide.to_string());
+        // Scaling across smaller and larger CPUs for every preset.
+        assert_eq!(threads_for(0, 8), (6, 2));
+        assert_eq!(threads_for(1, 8), (3, 1));
+        assert_eq!(threads_for(4, 8), (8, 4));
+        assert_eq!(threads_for(0, 16), (12, 5));
+        assert_eq!(threads_for(2, 16), (8, 4));
+        assert_eq!(threads_for(4, 16), (16, 8));
+        assert_eq!(threads_for(0, 32), (16, 10));
+        assert_eq!(threads_for(4, 32), (20, 12));
+        // Skip intro sets VICTORY_SKIP_BINK=intro (and stays unset when off).
+        assert!(!s.contains_key("VICTORY_SKIP_BINK"));
+        let skipped = Choices { skip_intro: true, ..Choices::default() }.settings(false);
+        assert_eq!(skipped["VICTORY_SKIP_BINK"], "intro");
         // Series S mode forces FSR 4K and frame generation off (FSR 4K is Series X only).
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
         assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));

@@ -35,6 +35,7 @@ pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
+pub mod rt_preset;
 pub mod stream_limits;
 pub mod queue_hook;
 pub mod settings_hook;

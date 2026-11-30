@@ -30,7 +30,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::SHCreateMemStream;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::choices::{CAPS, Choices, OUTPUTS, PROFILES, extra};
+use super::choices::{
+    CAPS, Choices, INPLACE_MODES, OUTPUTS, PROFILES, THREAD_PROFILES, extra, logical_cpus, thread_counts, threads_for,
+};
 use super::{
     BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, fmt_num, home, keep, kept, probe_cache, start, wide,
 };
@@ -134,11 +136,14 @@ enum What {
     Soft,
     Log,
     GpuOpt,
+    Inplace,
+    Threads,
     Safe,
     Defaults,
     // Game & Tools tab
     Browse,
     Prepare,
+    SkipIntro,
     Shaders,
     Warm,
     WarmAll,
@@ -174,11 +179,15 @@ const fn row(what: What, tab: Tab, kind: Kind, label: &'static str, y: i32, help
     Widget { what, scope: Scope::Tab(tab), kind, label, help, at: [42, y, 640, 40] }
 }
 
+const fn perf_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
+    Widget { what, scope: Scope::Tab(Tab::Performance), kind, label, help, at: [42, y, 640, 36] }
+}
+
 const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], help: &'static str) -> Widget {
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 31] = [
+const WIDGETS: [Widget; 34] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
@@ -199,20 +208,23 @@ const WIDGETS: [Widget; 31] = [
     row(What::Borderless, Tab::Graphics, Kind::Switch, "Borderless full screen", 404, "The picture over the whole screen, without a window frame."),
     row(What::RayTracing, Tab::Graphics, Kind::Switch, "Ray-traced lighting", 446, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
     // --- Performance tab ---
-    row(What::Fast, Tab::Performance, Kind::Switch, "Fast renderer", 104, "The renderer settings measured to save time. Recommended."),
-    row(What::Stream, Tab::Performance, Kind::Switch, "Larger streaming limits", 146, "The game's streaming limits raised from the console's. Recommended."),
-    row(What::Soft, Tab::Performance, Kind::Switch, "Software page table", 188, "Streams through a page table of ours: no freezes while driving. Recommended."),
-    row(What::Log, Tab::Performance, Kind::Switch, "Write a log", 230, "A log of each run in the logs folder."),
-    row(What::GpuOpt, Tab::Performance, Kind::Switch, "Extra GPU optimizations", 272, "Enables aggressive barrier joining, enhanced target barriers, 256 KiB VRAM buffer placement, and fast legacy-mul shaders (requires Translate + Warm Used)."),
-    button(What::Safe, Scope::Tab(Tab::Performance), "SAFE SETTINGS", [42, 354, 312, 40], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
-    button(What::Defaults, Scope::Tab(Tab::Performance), "RESTORE DEFAULTS", [370, 354, 312, 40], "Everything as it is recommended. The game's place stays."),
+    perf_row(What::Fast, Kind::Switch, "Fast renderer", 90, "The renderer settings measured to save time. Recommended."),
+    perf_row(What::Stream, Kind::Switch, "Larger streaming limits", 128, "The game's streaming limits raised from the console's. Recommended."),
+    perf_row(What::Soft, Kind::Switch, "Software page table", 166, "Streams through a page table of ours: no freezes while driving. Recommended."),
+    perf_row(What::Log, Kind::Switch, "Write a log", 204, "A log of each run in the logs folder."),
+    perf_row(What::GpuOpt, Kind::Switch, "Extra GPU optimizations", 242, "Enables submission-time prep (full), aggressive barrier joining, enhanced target barriers, 256 KiB VRAM buffer placement, and fast legacy-mul shaders (requires Translate + Warm Used)."),
+    perf_row(What::Inplace, Kind::Step, "In-place memory", 280, "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed."),
+    perf_row(What::Threads, Kind::Step, "Worker threads", 318, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count."),
+    button(What::Safe, Scope::Tab(Tab::Performance), "SAFE SETTINGS", [42, 392, 312, 36], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
+    button(What::Defaults, Scope::Tab(Tab::Performance), "RESTORE DEFAULTS", [370, 392, 312, 36], "Everything as it is recommended. The game's place stays."),
     // --- Game & Tools tab ---
     button(What::Browse, Scope::Tab(Tab::Tools), "BROWSE", [572, 106, 110, 40], "Where the game is. Found by itself if this program is in the game's folder."),
-    row(What::Prepare, Tab::Tools, Kind::Switch, "Translate and warm before playing", 204, "Does both before every start. Quick when there is nothing new."),
-    button(What::Shaders, Scope::Tab(Tab::Tools), "TRANSLATE", [42, 304, 204, 42], "Translates the game's shaders ahead of time. Once after each update; may take a while."),
-    button(What::Warm, Scope::Tab(Tab::Tools), "WARM USED", [260, 304, 204, 42], "Compiles what you have met so far, so it does not stutter next time."),
-    button(What::WarmAll, Scope::Tab(Tab::Tools), "WARM ALL", [478, 304, 204, 42], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
-    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS FOLDER", [42, 408, 240, 40], "Opens the folder where run logs and launcher output are kept."),
+    row(What::Prepare, Tab::Tools, Kind::Switch, "Translate and warm before playing", 198, "Does both before every start. Quick when there is nothing new."),
+    row(What::SkipIntro, Tab::Tools, Kind::Switch, "Skip starting intro", 240, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
+    button(What::Shaders, Scope::Tab(Tab::Tools), "TRANSLATE", [42, 336, 204, 42], "Translates the game's shaders ahead of time. Once after each update; may take a while."),
+    button(What::Warm, Scope::Tab(Tab::Tools), "WARM USED", [260, 336, 204, 42], "Compiles what you have met so far, so it does not stutter next time."),
+    button(What::WarmAll, Scope::Tab(Tab::Tools), "WARM ALL", [478, 336, 204, 42], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
+    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS FOLDER", [42, 438, 240, 40], "Opens the folder where run logs and launcher output are kept."),
     // --- Global bottom bar ---
     Widget { what: What::StatusArea, scope: Scope::Global, kind: Kind::BottomLink, label: "System status", help: "Click to open Game & Tools or locate the game executable.", at: [28, 572, 850, 64] },
     button(What::Play, Scope::Global, "PLAY", [896, 578, 228, 52], "Starts the game. This window comes back when it ends."),
@@ -316,6 +328,19 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
         What::FramegenVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3)),
         What::Output => fixed(&OUTPUTS.map(|(_, label, ..)| label), c.output.min(OUTPUTS.len() - 1)),
         What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
+        What::Inplace => fixed(&INPLACE_MODES, usize::from(c.inplace.min(2))),
+        What::Threads => {
+            let cpus = logical_cpus();
+            let names: Vec<String> = THREAD_PROFILES
+                .iter()
+                .enumerate()
+                .map(|(i, (_, label))| {
+                    let (thin, wide) = threads_for(i, cpus);
+                    format!("{label} ({thin} thin \u{00b7} {wide} wide)")
+                })
+                .collect();
+            (names, c.threads.min(THREAD_PROFILES.len() - 1))
+        }
         What::Cap => {
             let near = |v: &str| matches!((v.parse::<f64>(), c.cap.parse::<f64>()), (Result::Ok(a), Result::Ok(b)) if (a - b).abs() < 0.05);
             match CAPS.iter().position(|(v, _)| near(v)) {
@@ -341,6 +366,8 @@ fn choose(what: What, at: usize, c: &mut Choices) {
         What::FramegenVersion => c.framegen_3 = at == 1,
         What::Output => c.output = at.min(OUTPUTS.len() - 1),
         What::Console => c.series_s = at == 1,
+        What::Inplace => c.inplace = at.min(2) as u8,
+        What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
         What::Cap => {
             if let Some((v, _)) = CAPS.get(at) {
                 c.cap = (*v).to_owned();
@@ -361,6 +388,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Log => &mut c.log,
         What::GpuOpt => &mut c.gpu_opt,
         What::Prepare => &mut c.prepare,
+        What::SkipIntro => &mut c.skip_intro,
         _ => return None,
     })
 }
@@ -372,6 +400,7 @@ fn usable(what: What, c: &Choices, has_progress: bool) -> bool {
         What::Fsr | What::Output => !c.series_s,
         What::FsrVersion | What::Framegen => !c.series_s && c.fsr != 0,
         What::FramegenVersion => !c.series_s && c.fsr != 0 && c.framegen,
+        What::Threads => c.fast,
         What::Play => !BUSY.load(Ordering::Acquire) || has_progress,
         What::Shaders | What::Warm | What::WarmAll => !BUSY.load(Ordering::Acquire),
         _ => true,
@@ -834,6 +863,20 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
                 meta.push(("CACHE", "Needs Translate + Warm".into(), AMBER));
             }
         }
+        What::Inplace => {
+            meta.push(("MEMORY IMPACT", if s.choices.inplace > 0 { "Pins up to 4 GiB RAM".into() } else { "No extra RAM pinned".into() }, if s.choices.inplace > 0 { AMBER } else { SUBTEXT }));
+            meta.push(("SHADER CACHE", "No rebuild needed".into(), TEAL));
+        }
+        What::Threads => {
+            let cpus = logical_cpus();
+            let (thin, wide) = thread_counts(s.choices.threads);
+            meta.push(("DETECTED CPUS", format!("{cpus} logical threads"), SUBTEXT));
+            meta.push(("ACTIVE POOL", if s.choices.fast { format!("{thin} thin \u{00b7} {wide} wide") } else { "Safe mode (default)".into() }, if s.choices.fast { TEAL } else { DIM }));
+        }
+        What::SkipIntro => {
+            meta.push(("SCOPE", "Startup intro only (4K)".into(), TEAL));
+            meta.push(("CUTSCENES", "Preserved".into(), SUBTEXT));
+        }
         What::Browse | What::Prepare | What::Shaders | What::Warm | What::WarmAll | What::ToolsLogs => {
             let found = Path::new(&s.choices.exe).is_file();
             meta.push(("GAME BINARY", if found { "Located".into() } else { "Not selected".into() }, if found { TEAL } else { AMBER }));
@@ -889,7 +932,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
     // Compact hint footer in the inspector, tailored per tab.
     let footer_hint = match s.tab {
         Tab::Graphics => "Click a row to toggle or step. Right-click a stepper to step back.",
-        Tab::Performance => "Click any switch to toggle, or enter VICTORY_* overrides on the left.",
+        Tab::Performance => "Click a row to toggle or step. Right-click a stepper to step back.",
         Tab::Tools => "Enter launches the game  \u{00b7}  Esc returns Home.",
         Tab::Home => "",
     };
@@ -907,22 +950,22 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             c.text("DISPLAY & CONSOLE", [42, 290, 640, 22], 13, 700, INK, LINE);
         }
         Tab::Performance => {
-            c.text("RENDERER & STREAMING", [42, 74, 640, 22], 13, 700, INK, LINE);
-            c.text("PRESETS", [42, 326, 640, 22], 13, 700, INK, LINE);
-            c.text("LAUNCH OVERRIDES", [42, 412, 640, 22], 13, 700, INK, LINE);
-            c.round_argb([42, 440, 640, 38], 3, 0xff00_0000 | FIELD_RGB);
-            c.stroke_round_argb([42, 440, 640, 38], 3, 1.0, BORDER_CRISP_ARGB);
-            c.text("Semicolon-separated VICTORY_* variables applied over all other settings.", [42, 484, 640, 22], 11, 400, DIM, LINE);
+            c.text("RENDERER & STREAMING", [42, 66, 640, 20], 13, 700, INK, LINE);
+            c.text("PRESETS", [42, 368, 640, 20], 13, 700, INK, LINE);
+            c.text("LAUNCH OVERRIDES", [42, 442, 640, 20], 13, 700, INK, LINE);
+            c.round_argb([42, 466, 640, 34], 3, 0xff00_0000 | FIELD_RGB);
+            c.stroke_round_argb([42, 466, 640, 34], 3, 1.0, BORDER_CRISP_ARGB);
+            c.text("Semicolon-separated VICTORY_* variables applied over all other settings.", [42, 504, 640, 20], 11, 400, DIM, LINE);
         }
         Tab::Tools => {
             c.text("GAME EXECUTABLE", [42, 74, 640, 22], 13, 700, INK, LINE);
             c.round_argb([42, 106, 518, 40], 3, 0xff00_0000 | FIELD_RGB);
             c.stroke_round_argb([42, 106, 518, 40], 3, 1.0, BORDER_CRISP_ARGB);
-            c.text("BEFORE PLAYING", [42, 174, 640, 22], 13, 700, INK, LINE);
-            c.text("SHADERS & PIPELINE CACHE", [42, 272, 260, 22], 13, 700, INK, LINE);
+            c.text("BEFORE PLAYING", [42, 170, 640, 22], 13, 700, INK, LINE);
+            c.text("SHADERS & PIPELINE CACHE", [42, 306, 260, 22], 13, 700, INK, LINE);
             let (summary, scol) = cache_summary(s.cache);
-            c.text(&summary, [306, 272, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
-            c.text("DIAGNOSTICS", [42, 376, 640, 22], 13, 700, INK, LINE);
+            c.text(&summary, [306, 306, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
+            c.text("DIAGNOSTICS", [42, 408, 640, 22], 13, 700, INK, LINE);
         }
         Tab::Home => return,
     }
@@ -1495,7 +1538,7 @@ fn act(window: HWND, what: What) {
         What::Safe => {
             with(|s| {
                 let c = &mut s.choices;
-                (c.fast, c.stream, c.soft, c.gpu_opt) = (false, false, false, false);
+                (c.fast, c.stream, c.soft, c.gpu_opt, c.inplace) = (false, false, false, false, 0);
             });
             refresh_cache(window);
             return;
@@ -1707,7 +1750,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 fn edits(window: HWND) {
     for (id, [x, y, w, h], size, hint) in [
         (EXE, [54, 117, 494, 18], 14, "game_scarlett_master.exe"),
-        (EXTRA, [54, 450, 616, 18], 13, "VICTORY_NAME=value; VICTORY_OTHER=value"),
+        (EXTRA, [54, 474, 616, 18], 13, "VICTORY_NAME=value; VICTORY_OTHER=value"),
     ] {
         // SAFETY: a control in our window, with a font for the process's life.
         unsafe {
@@ -1836,7 +1879,16 @@ mod tests {
     #[test]
     fn values_are_gone_through() {
         let mut c = Choices::default();
-        for what in [What::Fsr, What::FsrVersion, What::FramegenVersion, What::Output, What::Cap, What::Console] {
+        for what in [
+            What::Fsr,
+            What::FsrVersion,
+            What::FramegenVersion,
+            What::Output,
+            What::Cap,
+            What::Console,
+            What::Inplace,
+            What::Threads,
+        ] {
             let all = values(what, &c).0.len();
             for at in 0..all {
                 choose(what, at, &mut c);

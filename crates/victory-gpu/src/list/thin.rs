@@ -630,12 +630,8 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let asked = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let force = std::env::var_os("VICTORY_THIN_THREADS_FORCE").is_some_and(|v| v == "1");
     let logical = std::thread::available_parallelism().map_or(16, usize::from);
-    let mut threads = asked.unwrap_or(8usize).clamp(1, 32);
-    if !force && logical <= 16 {
-        threads = threads.min((logical / 2).max(6));
-    }
+    let threads = asked.unwrap_or_else(|| (logical / 2).clamp(6, 12)).clamp(1, 32);
     tracing::info!(threads, logical, asked, "thin list translator threads");
     for i in 0..threads {
         let worker = move || {

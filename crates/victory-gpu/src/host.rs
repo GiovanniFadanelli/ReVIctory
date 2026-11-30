@@ -2758,6 +2758,10 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Last `(shadow_ptr, address, len)` inserted into `refreshed` since the
+    /// last title write: avoids hashing into `refreshed` on consecutive
+    /// identical refreshes.
+    last_refresh: (usize, usize, usize),
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
@@ -2775,9 +2779,9 @@ struct Deferred {
     /// Which program is bound where in the steps.
     programs: early::Programs,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Last GPU source copied into each aliased host texture in this list.
-    texture_aliases: std::collections::HashMap<usize, usize>,
+    texture_aliases: std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2814,9 +2818,67 @@ impl Deferred {
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
+        self.last_refresh = (0, 0, 0);
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+    }
+
+    /// Empties every field for the list's next recording while keeping
+    /// modest collection capacities so resets do not churn the heap.
+    fn clear_for_reuse(&mut self) {
+        const CAP_MOST: usize = 4096;
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.copies.clear();
+        if self.copies.capacity() > CAP_MOST {
+            self.copies.shrink_to(CAP_MOST);
+        }
+        self.uploads.clear();
+        if self.uploads.capacity() > CAP_MOST {
+            self.uploads.shrink_to(CAP_MOST);
+        }
+        self.upload_bytes = 0;
+        self.kept.clear();
+        if self.kept.capacity() > CAP_MOST {
+            self.kept.shrink_to(CAP_MOST);
+        }
+        self.bound.clear();
+        if self.bound.capacity() > CAP_MOST {
+            self.bound.shrink_to(CAP_MOST);
+        }
+        self.last_refresh = (0, 0, 0);
+        self.refreshed.clear();
+        if self.refreshed.capacity() > CAP_MOST {
+            self.refreshed.shrink_to(CAP_MOST);
+        }
+        self.gpu_written.clear();
+        if self.gpu_written.capacity() > CAP_MOST {
+            self.gpu_written.shrink_to(CAP_MOST);
+        }
+        self.filled.clear();
+        if self.filled.capacity() > CAP_MOST {
+            self.filled.shrink_to(CAP_MOST);
+        }
+        self.placed = Default::default();
+        self.programs.clear(CAP_MOST);
+        self.textures.clear();
+        if self.textures.capacity() > CAP_MOST {
+            self.textures.shrink_to(CAP_MOST);
+        }
+        self.texture_aliases.clear();
+        if self.texture_aliases.capacity() > CAP_MOST {
+            self.texture_aliases.shrink_to(CAP_MOST);
+        }
+        self.writes.clear();
+        if self.writes.capacity() > CAP_MOST {
+            self.writes.shrink_to(CAP_MOST);
+        }
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
     }
 }
 
@@ -5201,14 +5263,19 @@ impl Host {
                     if own.is_none() && looks.is_none() && upq::on() {
                         let sides: Vec<_> = dirty.iter().map(|(shadow, _)| shadow.card_sides()).collect();
                         let mut ranges: Vec<upq::Range<'_>> = Vec::new();
+                        let mut card_offsets: Vec<u64> = Vec::new();
                         for ((shadow, rs), side) in dirty.iter().zip(&sides) {
                             if let Some((staging, _, _)) = side {
-                                ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, a as u64, *staging, (b - a) as u64)));
+                                let card_off = shadow.card_offset();
+                                for &(a, b) in rs {
+                                    ranges.push((&shadow.buffer, a as u64, *staging, (b - a) as u64));
+                                    card_offsets.push(card_off);
+                                }
                             }
                         }
                         up = upq::send(self, &self.queue, &ranges, |i, bounce, at| {
                             let (card, offset, _, bytes) = ranges[i];
-                            list.CopyBufferRegion(card, offset, bounce, at, bytes);
+                            list.CopyBufferRegion(card, card_offsets[i] + offset, bounce, at, bytes);
                         });
                     }
                     for (shadow, ranges) in &dirty {
@@ -5216,8 +5283,9 @@ impl Host {
                             continue;
                         };
                         if own.is_none() && up.is_none() {
+                            let card_off = shadow.card_offset();
                             for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                list.CopyBufferRegion(&shadow.buffer, card_off + a as u64, staging, a as u64, (b - a) as u64);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -5255,7 +5323,7 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress() + shadow.card_offset());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
@@ -5381,7 +5449,7 @@ impl Host {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
@@ -7628,7 +7696,7 @@ impl HostList {
         }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear_for_reuse();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8305,6 +8373,7 @@ impl HostList {
 
     /// The program bound now, for the log (where the list notes them,
     /// [`early::Programs`]).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn program_now(&self) -> Option<String> {
         let deferred = self.deferred();
         deferred.programs.last()
@@ -8403,6 +8472,10 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.last_refresh == key {
+            return;
+        }
+        deferred.last_refresh = key;
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
@@ -9128,9 +9201,14 @@ fn refresh_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
             let start = std::time::Instant::now();
             work(i);
             let own = start.elapsed().as_nanos() as u64;
+            let lag = (start - began).as_nanos() as u64;
             seen[0].fetch_add(own, Ordering::Relaxed);
-            seen[1].fetch_max(own, Ordering::Relaxed);
-            seen[2].fetch_max((start - began).as_nanos() as u64, Ordering::Relaxed);
+            if own > seen[1].load(Ordering::Relaxed) {
+                seen[1].fetch_max(own, Ordering::Relaxed);
+            }
+            if lag > seen[2].load(Ordering::Relaxed) {
+                seen[2].fetch_max(lag, Ordering::Relaxed);
+            }
         });
         let wall = began.elapsed().as_nanos() as u64;
         let add = |i: usize, v: u64| FLUSH_SHAPE[i].fetch_add(v, Ordering::Relaxed);
@@ -12397,6 +12475,160 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Creates a reserved (tiled) raw-UAV buffer of `size` bytes (multiple of
+    /// 64 KiB) whose tiles are backed incrementally via [`Host::map_buffer_tiles`].
+    pub(crate) fn reserved_uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: plain feature query on a live device.
+        let ok = unsafe {
+            self.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), std::mem::size_of_val(&opts) as u32)
+                .is_ok()
+        };
+        if !ok || opts.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED {
+            return None;
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 65536,
+            Width: size.max(65536),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain reserved buffer creation on a live device.
+        match unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) } {
+            Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                if let Some(b) = &buffer {
+                    crate::book::made(b, || "a reserved unordered access buffer".into());
+                }
+                buffer
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, size, "no reserved unordered-access buffer");
+                None
+            }
+        }
+    }
+
+    /// Allocates a `size`-byte default buffer heap, makes it resident, maps it
+    /// into `[offset, offset + size)` of the reserved buffer `buffer`, and
+    /// waits on a fence so every queue sees the tile mapping immediately.
+    #[track_caller]
+    pub(crate) fn map_buffer_tiles(&self, buffer: &ID3D12Resource, offset: u64, size: u64) -> Option<ID3D12Heap> {
+        const TILE: u64 = 65536;
+        debug_assert!(offset.is_multiple_of(TILE) && size.is_multiple_of(TILE) && size > 0);
+        let caller = std::panic::Location::caller();
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: TILE,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation on a live device.
+        if let Err(e) = unsafe { self.device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, size, "no heap for reserved arena tiles");
+            return None;
+        }
+        let heap = heap?;
+        if let Err(e) = resident(&self.device, &heap) {
+            tracing::warn!(error = %e, size, "reserved arena tile heap not resident");
+            return None;
+        }
+        // Dedicated copy queue for tile mapping updates so we never contend or
+        // race with `self.queue` (direct) or `upq` (upload copy queue).
+        static TILE_QUEUE: Mutex<Option<(ID3D12CommandQueue, ID3D12Fence, u64)>> = Mutex::new(None);
+        let tiles = (size / TILE) as u32;
+        let coord = D3D12_TILED_RESOURCE_COORDINATE {
+            X: (offset / TILE) as u32,
+            Y: 0,
+            Z: 0,
+            Subresource: 0,
+        };
+        let region = D3D12_TILE_REGION_SIZE {
+            NumTiles: tiles,
+            UseBox: false.into(),
+            Width: 0,
+            Height: 0,
+            Depth: 0,
+        };
+        let flags = D3D12_TILE_RANGE_FLAG_NONE;
+        let heap_offset = 0u32;
+        let (fence, value) = {
+            let mut slot = TILE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                // SAFETY: plain copy queue & fence creation on a live device.
+                let made = unsafe {
+                    (|| -> windows::core::Result<(ID3D12CommandQueue, ID3D12Fence, u64)> {
+                        let q: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                            ..Default::default()
+                        })?;
+                        let f: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                        Ok((q, f, 0))
+                    })()
+                };
+                match made {
+                    Ok(q) => *slot = Some(q),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "no queue for reserved arena tile mappings");
+                        return None;
+                    }
+                }
+            }
+            let Some((queue, fence, value)) = slot.as_mut() else {
+                return None;
+            };
+            // SAFETY: live reserved resource, resident heap, in-bounds tile range.
+            unsafe {
+                queue.UpdateTileMappings(
+                    buffer,
+                    1,
+                    Some(&coord),
+                    Some(&region),
+                    Some(&heap),
+                    1,
+                    Some(&flags),
+                    Some(&heap_offset),
+                    Some(&tiles),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            *value += 1;
+            // SAFETY: live queue and fence.
+            if let Err(e) = unsafe { queue.Signal(&*fence, *value) } {
+                tracing::warn!(error = %e, "tile mapping fence signal failed");
+                return None;
+            }
+            (fence.clone(), *value)
+        };
+        // SAFETY: live fence; null event blocks until `UpdateTileMappings` completes.
+        if let Err(e) = unsafe {
+            if fence.GetCompletedValue() < value {
+                fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
+            } else {
+                Ok(())
+            }
+        } {
+            tracing::warn!(error = %e, "tile mapping fence wait failed");
+            return None;
+        }
+        crate::ledger::note(&heap, crate::ledger::slot_at("card buffers", caller, true), size, || {
+            format!("reserved arena tiles of {} MB", size >> 20)
+        });
+        Some(heap)
     }
 }
 

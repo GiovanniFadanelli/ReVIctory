@@ -3,10 +3,11 @@
 //! skipped has its first frame decoded by the title's own call (so what the
 //! title draws over it has a picture under it) and is then put on its last
 //! frame, decoding nothing more, so the title's own end-of-movie check ends it
-//! at once. Off by default (every movie plays, the intro too); `1` skips
-//! the full-screen movies that do not loop (logos, intros; narrower ones,
-//! the world's TVs and phone calls, play), `all` those that loop too (menu
-//! backgrounds, which then stay dark), `0` none.
+//! at once. Off by default (every movie plays, the intro too); `intro` skips
+//! only the first full-screen 4K non-looping startup intro movie (leaving all
+//! in-game cutscenes, TVs, phone calls, and menu backgrounds intact); `1`
+//! skips all 4K non-looping movies; `all` skips looping ones too (menu
+//! backgrounds, which then stay dark); `0` skips none.
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -24,7 +25,7 @@ mod sound;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
@@ -35,7 +36,9 @@ use victory_pe::ImportSymbol;
 #[repr(u8)]
 enum Mode {
     Off,
-    /// Movies that play once.
+    /// Only the startup intro movie(s) (`VICTORY_SKIP_BINK_COUNT`, default 1).
+    Intro,
+    /// Full-screen 4K movies that play once.
     NotLooping,
     All,
 }
@@ -49,11 +52,12 @@ fn parse_mode(value: Option<&OsStr>) -> Mode {
         "0" => Mode::Off,
         "" => Mode::NotLooping,
         "1" => Mode::NotLooping,
+        v if v.eq_ignore_ascii_case("intro") => Mode::Intro,
         v if v.eq_ignore_ascii_case("all") => Mode::All,
         v => {
             tracing::warn!(
                 value = v,
-                "VICTORY_SKIP_BINK: expected 1 or all; not skipping"
+                "VICTORY_SKIP_BINK: expected intro, 1, or all; not skipping"
             );
             Mode::Off
         }
@@ -118,19 +122,37 @@ static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and where each is ([`Phase`]).
 static MOVIES: Mutex<Option<HashMap<usize, Seen>>> = Mutex::new(None);
+/// How many movies have been skipped so far in this run.
+static SKIPPED_COUNT: AtomicU32 = AtomicU32::new(0);
 /// When the wrappers were first bound (the title loading).
 static BOUND_AT: OnceLock<std::time::Instant> = OnceLock::new();
 
-/// The narrowest movie that is skipped (`VICTORY_SKIP_BINK_WIDTH`, 2560;
-/// `0`: any). The title's intro is a full-screen 3840x2160 movie; its
-/// in-game TV channels and the faces of phone calls are 1920x1080 Bink
-/// movies that do not loop either (151 to 10,391 frames), played onto
-/// textures in the world: skipped too, the TV showed garbage and the caller
-/// was silent (run play-20261127-200851; the house's TV opened 45 s in,
-/// before the intro had ended, so no time window tells them apart).
+/// The narrowest movie that is skipped (`VICTORY_SKIP_BINK_WIDTH`, 3840;
+/// `0`: any). The title's starting intro is a 3840x2160 450-frame movie;
+/// in-game pre-rendered cutscenes are 2560x1440 (84–263 frames) and in-world
+/// TV channels / phone calls are 1920x1080 (151–10,391 frames). Requiring
+/// 3840 keeps all 2560x1440 cutscenes and 1920x1080 world videos playing.
 fn skip_width() -> u32 {
     static WIDTH: OnceLock<u32> = OnceLock::new();
-    *WIDTH.get_or_init(|| std::env::var("VICTORY_SKIP_BINK_WIDTH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2560))
+    *WIDTH.get_or_init(|| std::env::var("VICTORY_SKIP_BINK_WIDTH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3840))
+}
+
+/// Maximum number of movies skipped in this run (`VICTORY_SKIP_BINK_COUNT`).
+/// Defaults to `1` in [`Mode::Intro`] (only the single 4K boot intro), and
+/// `None` (unlimited) in [`Mode::NotLooping`] / [`Mode::All`].
+fn skip_limit(mode: u8) -> Option<u32> {
+    static FROM_ENV: OnceLock<Option<u32>> = OnceLock::new();
+    let explicit = *FROM_ENV.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_BINK_COUNT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    });
+    match explicit {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None if mode == Mode::Intro as u8 => Some(1),
+        None => None,
+    }
 }
 
 /// Seconds after the title is loaded during which movies are skipped
@@ -272,12 +294,19 @@ fn decide(i: usize, movie: *mut Movie) -> Action {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        // Looping ones only with `all`; ones that play once only if full
-        // screen ([`skip_width`]: narrower ones are the world's TVs and
-        // phone calls).
+        let mode = MODE.load(Ordering::Relaxed);
+        let under_limit = skip_limit(mode).is_none_or(|limit| SKIPPED_COUNT.load(Ordering::Relaxed) < limit);
+        // Looping ones only with `all`; non-looping ones only if 4K full-screen
+        // ([`skip_width`]: narrower 2560x1440 movies are in-game cutscenes and
+        // 1920x1080 ones are the world's TVs and phone calls). In `intro` mode,
+        // stop after the first skipped startup intro movie.
         let skip = m.frames > 0
-            && if looping { MODE.load(Ordering::Relaxed) == Mode::All as u8 } else { m.width >= skip_width() }
+            && under_limit
+            && if looping { mode == Mode::All as u8 } else { m.width >= skip_width() }
             && in_skip_window();
+        if skip {
+            SKIPPED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         tracing::info!(
             width = m.width,
             height = m.height,
@@ -418,6 +447,8 @@ mod tests {
         assert_eq!(mode(""), Mode::NotLooping);
         assert_eq!(mode("0"), Mode::Off);
         assert_eq!(mode("1"), Mode::NotLooping);
+        assert_eq!(mode("intro"), Mode::Intro);
+        assert_eq!(mode(" INTRO "), Mode::Intro);
         assert_eq!(mode("all"), Mode::All);
         assert_eq!(mode(" ALL "), Mode::All);
         assert_eq!(mode("yes"), Mode::Off);
@@ -534,8 +565,16 @@ mod tests {
         assert_eq!(menu.frame_num, 2);
         assert_eq!(CALLS.load(Ordering::Relaxed), 3);
 
-        // So does a 1920x1080 one that plays once (a TV channel, a phone
-        // call's face), whatever the mode.
+        // So do 2560x1440 in-game cutscenes and 1920x1080 world videos (TVs,
+        // phone calls).
+        let mut cutscene = movie(217, 0);
+        cutscene.width = 2560;
+        cutscene.height = 1440;
+        let cutscene_ptr: *mut Movie = &mut *cutscene;
+        assert_eq!(wait(cutscene_ptr, 0, 0, 0), 7);
+        assert_eq!(cutscene.frame_num, 1);
+        close(cutscene_ptr, 0, 0, 0);
+
         let mut tv = movie(4363, 0);
         let tv_ptr: *mut Movie = &mut *tv;
         assert_eq!(wait(tv_ptr, 0, 0, 0), 7);
@@ -544,8 +583,31 @@ mod tests {
 
         close(intro_ptr, 0, 0, 0);
         close(menu_ptr, 0, 0, 0);
-        assert_eq!(CLOSED.load(Ordering::Relaxed), 4);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 5);
         assert!(movies().as_ref().unwrap().is_empty());
+
+        // With `intro`, only the first 4K non-looping startup intro is skipped;
+        // any later 4K movie (e.g. a later cutscene) plays untouched.
+        SKIPPED_COUNT.store(0, Ordering::Relaxed);
+        bind(Mode::Intro, dll, "BinkWait", dll_wait);
+        let mut boot_intro = movie(450, 0);
+        boot_intro.width = 3840;
+        boot_intro.height = 2160;
+        let boot_ptr: *mut Movie = &mut *boot_intro;
+        assert_eq!(wait(boot_ptr, 0, 0, 0), 0);
+        do_async(boot_ptr, 0, 0, 0);
+        assert_eq!(async_wait(boot_ptr, 0, 0, 0), 1);
+        assert_eq!(boot_intro.frame_num, 450);
+        close(boot_ptr, 0, 0, 0);
+
+        let mut later_cutscene = movie(300, 0);
+        later_cutscene.width = 3840;
+        later_cutscene.height = 2160;
+        let later_ptr: *mut Movie = &mut *later_cutscene;
+        assert_eq!(wait(later_ptr, 0, 0, 0), 7);
+        next(later_ptr, 0, 0, 0);
+        assert_eq!(later_cutscene.frame_num, 2);
+        close(later_ptr, 0, 0, 0);
 
         // With `all`, looping movies are skipped too (decided per movie,
         // when it is first seen).

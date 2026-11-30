@@ -1,6 +1,6 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
-# The frame rate is capped at 30 (VICTORY_FRAME_INTERVAL_MS=33.333; 0 uncaps); intro movies play (VICTORY_SKIP_BINK=1 skips them).
+# The frame rate is capped at 30 (VICTORY_FRAME_INTERVAL_MS=33.333; 0 uncaps); intro movies play (-SkipIntro / VICTORY_SKIP_BINK=intro skips the starting intro only).
 # -Fast, -Stream and -SoftPages (below) are on by default; -NoFast, -NoStream and -NoSoftPages leave one
 # out (-NoSoftPages: the streaming path of 2026-11-27 11:55), and -Safe leaves out all three unless named.
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
@@ -139,6 +139,7 @@ param(
     [switch]$FrameGen,
     [string]$Output = '',
     [switch]$Borderless,
+    [switch]$SkipIntro,
     [ValidateSet('series-x', 'series-s')][string]$Console,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$Fast,
@@ -207,6 +208,7 @@ if ($FrameGen) {
     $settings.VICTORY_FSR_FRAMEGEN = '1'
 }
 if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
+if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
 if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
@@ -248,7 +250,7 @@ if ($GpuOpt) {
     $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
     $settings.VICTORY_JOIN_BARRIERS_MORE = '1'; $settings.VICTORY_JOIN_CLAMP_BARRIERS = '1'
     $settings.VICTORY_TARGET_BARRIERS = '1'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
-    $settings.VICTORY_LEGACY_MUL = 'data'
+    $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_SUBMIT_PREP = 'full'
 }
 if ($Log) {
     $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + '.log'

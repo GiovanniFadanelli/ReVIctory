@@ -885,29 +885,61 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
+/// Gives back dynamic slots of the host heap behind each title heap in
+/// `ranges`, acquiring [`SHADER_HEAPS`] once for the batch.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
+    let mut last: (usize, Option<&host::HostHeap>) = (0, None);
+    for &(heap, first, n) in ranges {
+        let host = if heap == last.0 {
+            last.1
+        } else {
+            let found = heaps
+                .iter()
+                .any(|&(_, _, h)| h == heap)
+                // SAFETY: registered heaps are live (removed when dropped).
+                .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
+                .flatten();
+            last = (heap, found);
+            found
+        };
+        if let Some(host) = host {
+            host.release(first, n);
+        }
     }
 }
 
-/// Makes dynamic slots of the host heap behind the title heap at `heap` null
-/// views ([`host::Held`]), if that heap still exists.
+/// Makes dynamic slots of the host heap behind each title heap in `ranges`
+/// null views ([`host::Held`]), acquiring [`SHADER_HEAPS`] once and coalescing
+/// adjacent ranges on the same heap into single `CopyDescriptorsSimple` calls.
 #[cfg(windows)]
-pub(crate) fn null_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn null_dynamic_batch(mut ranges: Vec<(usize, u32, u32)>) {
+    if ranges.is_empty() {
+        return;
+    }
+    if ranges.len() > 1 {
+        ranges.sort_unstable_by_key(|&(h, first, _)| (h, first));
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.null_range(first, n);
+    let mut i = 0;
+    while i < ranges.len() {
+        let (heap, first, mut n) = ranges[i];
+        i += 1;
+        while i < ranges.len() && ranges[i].0 == heap && ranges[i].1 <= first.saturating_add(n) {
+            let end = ranges[i].1.saturating_add(ranges[i].2);
+            n = n.max(end.saturating_sub(first));
+            i += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.null_range(first, n);
+        }
     }
 }
 
@@ -1245,6 +1277,64 @@ fn inline() -> bool {
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Append-only count of published placed-view shapes in [`VIEWS`]: lets
+/// [`record_live`] check `PLACED` records with one atomic load (no TLS or lock).
+static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static NAMED_WHOLE_LOCAL: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    /// Direct-mapped TLS cache from placed-view [`Shape`] to its immutable
+    /// shape index (shapes are never removed, so hits never go stale).
+    static KEPT_SHAPE_INDEX: std::cell::RefCell<Option<Box<[Option<(Shape, u32)>]>>> = const { std::cell::RefCell::new(None) };
+}
+
+const KEPT_SHAPE_INDEX_LEN: usize = 512;
+
+#[inline]
+fn bump_named_whole(which: usize) {
+    NAMED_WHOLE_LOCAL.with(|cell| {
+        let mut counts = cell.get();
+        counts[which] += 1;
+        if counts[which] >= 64 {
+            NAMED_WHOLE[which].fetch_add(u64::from(counts[which]), std::sync::atomic::Ordering::Relaxed);
+            counts[which] = 0;
+        }
+        cell.set(counts);
+    });
+}
+
+#[inline]
+fn hash_shape(shape: &Shape) -> usize {
+    let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(shape.0);
+    for &w in &shape.1 {
+        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    for &w in &shape.2 {
+        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    ((h ^ (h >> 32)) as usize) & (KEPT_SHAPE_INDEX_LEN - 1)
+}
+
+fn kept_shape_index(shape: &Shape) -> Option<u32> {
+    let slot = hash_shape(shape);
+    KEPT_SHAPE_INDEX.with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .as_ref()
+            .and_then(|slots| slots[slot].as_ref())
+            .filter(|(s, _)| s == shape)
+            .map(|&(_, idx)| idx)
+    })
+}
+
+fn keep_shape_index(shape: Shape, idx: u32) {
+    let slot = hash_shape(&shape);
+    KEPT_SHAPE_INDEX.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let slots = cache.get_or_insert_with(|| vec![None; KEPT_SHAPE_INDEX_LEN].into_boxed_slice());
+        slots[slot] = Some((shape, idx));
+    });
+}
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
@@ -1416,6 +1506,7 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        SHAPE_COUNT.store(self.shapes.len(), std::sync::atomic::Ordering::Release);
         Some(at)
     }
 
@@ -1458,7 +1549,6 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(mut view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if let View::Placed(unordered, resource, desc) = &mut view
         && blanks_filler()
     {
@@ -1468,19 +1558,24 @@ fn words_for(mut view: View) -> [u32; 2] {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    bump_named_whole(0);
                     return words;
                 }
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                    // Nearly every placed view has a shape seen before: check
+                    // the thread-local append-only cache before touching VIEWS.
+                    let idx = kept_shape_index(&shape).or_else(|| {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        let found = known.or_else(|| views_write().shape(shape))?;
+                        keep_shape_index(shape, found);
+                        Some(found)
+                    });
+                    if let Some(idx) = idx {
+                        bump_named_whole(1);
+                        return placed_words(idx, address);
                     }
                 }
             }
@@ -1944,11 +2039,8 @@ pub(crate) fn record_live(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
         0 => generation_of(i) == Some(generation),
         CONSTANT => true,
-        // (Shapes are never taken out.)
-        PLACED => {
-            let n = shape_number(i, generation);
-            kept_shape(n).is_some() || views_read().shapes.get(n).is_some()
-        }
+        // (Shapes are append-only and never taken out.)
+        PLACED => shape_number(i, generation) < SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire),
         _ => false,
     }
 }

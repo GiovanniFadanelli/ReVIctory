@@ -458,8 +458,25 @@ static LATE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::Ato
 /// What a texture slot showed before its last write: its record (0: null or
 /// the neutral texture), when (ms), and the submissions begun and finished.
 #[cfg(feature = "diagnostics")]
-static BEFORE: Mutex<std::collections::BTreeMap<u32, (u64, u64, (u64, u64), &'static str)>> =
-    Mutex::new(std::collections::BTreeMap::new());
+type BeforeEntry = (u64, u64, (u64, u64), &'static str);
+
+#[cfg(feature = "diagnostics")]
+const BEFORE_SHARDS: usize = 64;
+
+#[cfg(feature = "diagnostics")]
+#[repr(align(64))]
+struct BeforeShard(
+    Mutex<Option<std::collections::HashMap<u32, BeforeEntry, std::hash::BuildHasherDefault<crate::host::AddressHash>>>>,
+);
+
+#[cfg(feature = "diagnostics")]
+static BEFORE: [BeforeShard; BEFORE_SHARDS] = [const { BeforeShard(Mutex::new(None)) }; BEFORE_SHARDS];
+
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn before_shard(index: u32) -> &'static BeforeShard {
+    &BEFORE[(index as usize) & (BEFORE_SHARDS - 1)]
+}
 
 #[cfg(feature = "diagnostics")]
 thread_local! {
@@ -532,8 +549,13 @@ fn swapped(index: u32, shown: u64, key: u64, by: &str) {
 #[cfg(feature = "diagnostics")]
 fn note_before(index: u32, was: u64, by: &'static str) {
     if crate::book::on() {
-        let entry = (was, crate::host::now_ms(), crate::host::submissions(), by);
-        BEFORE.lock().unwrap_or_else(|e| e.into_inner()).insert(index, entry);
+        let entry = (was, crate::host::coarse_ms(), crate::host::submissions(), by);
+        before_shard(index)
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(index, entry);
     }
 }
 
@@ -2127,7 +2149,7 @@ fn waited(w: &Waiting) -> bool {
 /// which order (no host heap needed, so it is tested without one).
 #[derive(Default)]
 pub(crate) struct TextureQueue {
-    slots: std::collections::BTreeMap<u32, Waiting>,
+    slots: std::collections::HashMap<u32, Waiting, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Writes counted over the run, shared by the shards of a heap's queue
     /// ([`TextureShards`]): each write's number is the run's order.
     writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -2268,23 +2290,58 @@ impl TextureQueue {
     }
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
-    /// ten thousand slots are sorted).
+    /// ten thousand slots are partially selected in O(N) rather than fully
+    /// sorted when `max` is smaller than the backlog).
     fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+        if max == 0 {
+            return Vec::new();
+        }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        if again.len() > max {
+            again.select_nth_unstable_by(max, newest_first);
+            again.truncate(max);
+            again.sort_unstable_by(newest_first);
+            return again.into_iter().map(|(_, index, write)| (index, write)).collect();
+        }
         again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        let need = max - again.len();
+        let mut order = Vec::with_capacity(again.len() + need.min(fresh.len()));
+        order.extend(again.iter().map(|&(_, index, write)| (index, write)));
+        if need == 0 || fresh.is_empty() {
+            return order;
+        }
+        if fresh.len() <= need {
+            fresh.sort_unstable_by(newest_first);
+            let (mut new, mut old) = (0, fresh.len());
+            while new < old && order.len() < max {
+                order.push((fresh[new].1, fresh[new].2));
+                new += 1;
+                if new < old && order.len() < max {
+                    old -= 1;
+                    order.push((fresh[old].1, fresh[old].2));
+                }
+            }
+            return order;
+        }
+        let hi = need.div_ceil(2);
+        let lo = need / 2;
+        fresh.select_nth_unstable_by(hi, newest_first);
+        fresh[..hi].sort_unstable_by(newest_first);
+        if lo > 0 {
+            let tail = &mut fresh[hi..];
+            let split = tail.len() - lo;
+            tail.select_nth_unstable_by(split, newest_first);
+            tail[split..].sort_unstable_by(newest_first);
+        }
+        let len = fresh.len();
+        for i in 0..hi {
+            order.push((fresh[i].1, fresh[i].2));
+            if i < lo {
+                let oldest = fresh[len - 1 - i];
+                order.push((oldest.1, oldest.2));
             }
         }
-        order.truncate(max);
         order
     }
 
@@ -2696,7 +2753,12 @@ pub(crate) fn slot_story(slot: u32) -> String {
         if let Some(at) = host.written.get(slot as usize) {
             text.push_str(&format!(", written last at {:.1} s", f64::from(at.load(Relaxed)) / 1e3));
         }
-        let before = BEFORE.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied();
+        let before = before_shard(index)
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|map| map.get(&index).copied());
         if let Some((was, at, (started, finished), by)) = before {
             let what = match view_at(was as u32, (was >> 32) as u32) {
                 _ if was == 0 => "nothing (or the neutral texture)".into(),
@@ -4646,7 +4708,7 @@ impl HostHeap {
     }
 
     /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
-    fn tabled_in(&self, index: u32, read: bool, frame: u64) {
+    pub(crate) fn tabled_in(&self, index: u32, read: bool, frame: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(stamp) = self.tabled.get(index as usize) else {
             return;
@@ -4754,6 +4816,10 @@ impl HostHeap {
     /// caller's to make null when it has let go of its own slot's lock
     /// ([`HostHeap::unmake_stale`]).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
+        self.note_buffer_with(index, view, seen, true)
+    }
+
+    fn note_buffer_with(&self, index: u32, view: Option<&View>, seen: bool, note_change: bool) -> Vec<(u32, u64)> {
         if self.sampler {
             return Vec::new();
         }
@@ -4858,7 +4924,7 @@ impl HostHeap {
         } else {
             self.buffers.remove(index)
         };
-        if was {
+        if was && note_change {
             self.changed.put(index);
         }
         stale
@@ -5010,10 +5076,11 @@ impl HostHeap {
         };
         if index >= victory_shader::emit::SLOT_STRIDES_COUNT
             || !table_sizes()
-            || entered.swap(size, std::sync::atomic::Ordering::Relaxed) == size
+            || entered.load(std::sync::atomic::Ordering::Relaxed) == size
         {
             return;
         }
+        entered.store(size, std::sync::atomic::Ordering::Relaxed);
         let sizes = (*data + victory_shader::emit::VIEW_SIZES as usize) as *mut u32;
         // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); the slot is the
         // caller's until its list is reset, and no list the card still runs
@@ -5026,8 +5093,12 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
-            self.put(index);
+            if let Some(from) = null_made(0) {
+                self.copy_from(index, from);
+            } else {
+                null_view_made(self.at(index));
+                self.put(index);
+            }
             self.size_is(index, 0);
         }
         self.clear_twin(index);
@@ -5078,10 +5149,15 @@ impl HostHeap {
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
         if let Some(made) = self.twins.get(index as usize)
+            && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            if let Some(from) = null_made(1) {
+                self.copy_from(self.raw + index, from);
+            } else {
+                null_buffer_view_made(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -5472,6 +5548,17 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_inner(index, handle, for_draw, true)
+    }
+
+    /// [`HostHeap::mirror`] from the heap buffer pass itself (`for_draw = true`,
+    /// without re-marking `self.changed` since the pass immediately records the
+    /// slot's new range in the same pass).
+    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
+        self.mirror_inner(index, handle, true, false)
+    }
+
+    fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, note_change: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -5514,10 +5601,10 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
-                let _ = self.note_buffer(index, None, false);
+                let _ = self.note_buffer_with(index, None, false, note_change);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer(index, None, false);
+                let _ = self.note_buffer_with(index, None, false, note_change);
             }
             return None;
         };
@@ -5526,7 +5613,7 @@ impl HostHeap {
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer(index, Some(&view), for_draw);
+            let stale = self.note_buffer_with(index, Some(&view), for_draw, note_change);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -5642,11 +5729,16 @@ impl HostHeap {
             self.made.set(index, if later { 0 } else { key });
             // (What the slot keeps, kept as soon as it is made: lent by this
             // thread's cache of made views where it can be, `keep_lent`.)
-            let made = !later
-                && made_view_keep(key, &view, self.at(index), self.twin(index), |kept| match kept {
+            let dst_twin = (index < self.twins.len() as u32).then(|| self.cpu(self.raw + index));
+            let made_in = if later {
+                MadeIn::None
+            } else {
+                made_view_keep(key, &view, self.sampler, self.cpu(index), dst_twin, |kept| match kept {
                     KeepIt::Owned(kept) => self.keep(index, kept),
                     KeepIt::Lent(kept) => self.keep_ref(index, kept),
-                });
+                })
+            };
+            let made = made_in != MadeIn::None;
             // ([`waits_gray`]: a texture slot left to wait, or whose texture
             // cannot be made, shows the gray stand-in rather than nothing;
             // [`shown_standin`]: so does one that showed a texture until now,
@@ -5668,10 +5760,39 @@ impl HostHeap {
                     null_for(&view, self.at(index));
                 }
             }
-            if made || !self.sampler {
-                self.put(index);
+            match made_in {
+                MadeIn::Direct { twinned } => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let now = crate::host::coarse_ms() as u32;
+                        if let Some(written) = self.written.get(index as usize) {
+                            written.store(now, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if twinned
+                            && let Some(written) = self.written.get((self.raw + index) as usize)
+                        {
+                            written.store(now, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    if twinned {
+                        if let Some(shown) = self.twins.get(index as usize) {
+                            shown.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else {
+                        self.clear_twin(index);
+                    }
+                }
+                MadeIn::Staged => {
+                    self.put(index);
+                    self.twin_made(index, twinned(&view));
+                }
+                MadeIn::None => {
+                    if !self.sampler {
+                        self.put(index);
+                    }
+                    self.clear_twin(index);
+                }
             }
-            self.twin_made(index, made && twinned(&view));
             if !made {
                 if standin {
                     self.neutral_given(index, stand.is_some(), texture_shown(shown), Gave::Written);
@@ -9656,10 +9777,19 @@ impl HostHeap {
         copy(first, n);
         let end = (first + n).min(self.twins.len() as u32);
         if first < end {
-            for made in &self.twins[first as usize..end as usize] {
-                made.store(false, std::sync::atomic::Ordering::Relaxed);
+            let mut twin_min = u32::MAX;
+            let mut twin_max = 0u32;
+            for (offset, made) in self.twins[first as usize..end as usize].iter().enumerate() {
+                if made.load(std::sync::atomic::Ordering::Relaxed) {
+                    made.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let idx = first + offset as u32;
+                    twin_min = twin_min.min(idx);
+                    twin_max = twin_max.max(idx);
+                }
             }
-            copy(self.raw + first, end - first);
+            if twin_min <= twin_max {
+                copy(self.raw + twin_min, twin_max - twin_min + 1);
+            }
         }
     }
 }
@@ -10362,20 +10492,40 @@ fn keep_lent() -> bool {
     crate::toggled!("VICTORY_KEEP_LENT")
 }
 
-/// [`made_view`], with what the slot is to keep handed to `keep` (lent where
-/// it can be, [`keep_lent`]) instead of returned. False: not made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MadeIn {
+    None,
+    Staged,
+    Direct { twinned: bool },
+}
+
+/// [`made_view_with`], with what the slot is to keep handed to `keep` (lent
+/// where it can be, [`keep_lent`]) instead of cloned. Copies directly from
+/// [`MirrorCache`] into `dst`/`dst_twin` without hopping through the staging
+/// slot, returning [`MadeIn::Direct`] so the caller skips `put`/`put_twin`.
 fn made_view_keep(
     key: u64,
     view: &View,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    sampler: bool,
+    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+    dst_twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     keep: impl FnOnce(KeepIt<'_>),
-) -> bool {
+) -> MadeIn {
     if !keep_lent() {
-        return made_view(key, view, at, twin).map(|kept| keep(KeepIt::Owned(kept))).is_some();
+        let mut out = None;
+        let made = made_view_with(key, view, sampler, dst, dst_twin, &mut |kept| {
+            out = Some(match kept {
+                KeepIt::Owned(kept) => kept,
+                KeepIt::Lent(kept) => kept.cloned(),
+            });
+        });
+        if let Some(kept) = out {
+            keep(KeepIt::Owned(kept));
+        }
+        return made;
     }
     let mut keep = Some(keep);
-    made_view_with(key, view, at, twin, &mut |kept| {
+    made_view_with(key, view, sampler, dst, dst_twin, &mut |kept| {
         if let Some(keep) = keep.take() {
             keep(kept);
         }
@@ -10383,27 +10533,27 @@ fn made_view_keep(
 }
 
 /// [`make_twinned`] for a title slot made from record `key`, from this
-/// thread's [`MirrorCache`] when it holds the view made at the same counts.
-fn made_view(key: u64, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) -> Option<Kept> {
-    let mut out = None;
-    made_view_with(key, view, at, twin, &mut |kept| {
-        out = Some(match kept {
-            KeepIt::Owned(kept) => kept,
-            KeepIt::Lent(kept) => kept.cloned(),
-        });
-    });
-    out
-}
-
-/// [`made_view`], what the slot keeps handed to `keep` (once, if made).
+/// thread's [`MirrorCache`] when it holds the view made at the same counts,
+/// handing what the slot keeps to `keep` (once, if made).
 fn made_view_with(
     key: u64,
     view: &View,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    sampler: bool,
+    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+    dst_twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     keep: &mut dyn FnMut(KeepIt<'_>),
-) -> bool {
-    let owned = |kept: Option<Kept>, keep: &mut dyn FnMut(KeepIt<'_>)| kept.map(|kept| keep(KeepIt::Owned(kept))).is_some();
+) -> MadeIn {
+    let make_staged = |keep: &mut dyn FnMut(KeepIt<'_>)| {
+        let at = staged(sampler, 0).unwrap_or(dst);
+        let twin = dst_twin.map(|t| staged(sampler, 1).unwrap_or(t));
+        match make_twinned(view, at, twin) {
+            Some(kept) => {
+                keep(KeepIt::Owned(kept));
+                MadeIn::Staged
+            }
+            None => MadeIn::None,
+        }
+    };
     let range = match view {
         View::Constant(..) => None,
         View::Placed(_, resource, desc) if resource[0] == 1 => {
@@ -10416,12 +10566,12 @@ fn made_view_with(
         _ => None,
     };
     let Some((address, len)) = mirror_cache_on().then_some(range).flatten() else {
-        return owned(make_twinned(view, at, twin), keep);
+        return make_staged(keep);
     };
     let Some(stamp) = crate::shadow::copies_stamp(address, len.max(1)) else {
-        return owned(make_twinned(view, at, twin), keep);
+        return make_staged(keep);
     };
-    let Some(host) = host() else { return false };
+    let Some(host) = host() else { return MadeIn::None };
     let copy = |from: D3D12_CPU_DESCRIPTOR_HANDLE, to: D3D12_CPU_DESCRIPTOR_HANDLE| {
         // SAFETY: a slot of a heap the card does not see, and one of ours.
         unsafe { host.device.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -10432,7 +10582,7 @@ fn made_view_with(
             *cache = MirrorCache::new();
         }
         let Some(cache) = cache.as_mut() else {
-            return owned(make_twinned(view, at, twin), keep);
+            return make_staged(keep);
         };
         // Memory short ([`mirror_caches_anew`]): begun anew first.
         let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
@@ -10447,17 +10597,13 @@ fn made_view_with(
         if let Some((place, twinned, made_at, kept)) = cache.made.get(&key)
             && *made_at == stamp
         {
-            copy(cache.slot(*place), at);
-            if let Some(twin) = twin {
-                if *twinned {
-                    copy(cache.slot(*place + 1), twin);
-                } else {
-                    null_buffer_view(twin);
-                }
+            copy(cache.slot(*place), dst);
+            if *twinned && let Some(dst_twin) = dst_twin {
+                copy(cache.slot(*place + 1), dst_twin);
             }
             bump(&MIRROR_HITS, 4);
             keep(KeepIt::Lent(kept.as_ref()));
-            return true;
+            return MadeIn::Direct { twinned: *twinned };
         }
         // Full, or old: begun anew (what it kept goes with it, let go on the
         // thread of things let go later).
@@ -10471,21 +10617,17 @@ fn made_view_with(
         }
         let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
         let Some(kept) = with_own_twin(cache.slot(place + 1), || make_twinned(view, cache.slot(place), Some(cache.slot(place + 1)))) else {
-            return false;
+            return MadeIn::None;
         };
         let twinned = twinned(view);
-        copy(cache.slot(place), at);
-        if let Some(twin) = twin {
-            if twinned {
-                copy(cache.slot(place + 1), twin);
-            } else {
-                null_buffer_view(twin);
-            }
+        copy(cache.slot(place), dst);
+        if twinned && let Some(dst_twin) = dst_twin {
+            copy(cache.slot(place + 1), dst_twin);
         }
         // (The cache keeps the reference made; the slot is lent it.)
         let entry = cache.made.entry(key).insert_entry((place, twinned, stamp, kept)).into_mut();
         keep(KeepIt::Lent(entry.3.as_ref()));
-        true
+        MadeIn::Direct { twinned }
     })
 }
 

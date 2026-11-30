@@ -526,9 +526,7 @@ impl State {
         let dynamic = std::mem::take(&mut self.dynamic);
         let held = std::mem::take(&mut self.held);
         if nulled.is_empty() {
-            for (heap, first, n) in dynamic {
-                crate::descriptor::release_dynamic(heap, first, n);
-            }
+            crate::descriptor::release_dynamic_batch(&dynamic);
             if !held.is_empty() {
                 crate::host::retire(held);
             }
@@ -539,12 +537,8 @@ impl State {
             let held = Sent(held);
             crate::host::later(move || {
                 let held = held;
-                for (heap, first, n) in nulled {
-                    crate::descriptor::null_dynamic(heap, first, n);
-                }
-                for (heap, first, n) in dynamic {
-                    crate::descriptor::release_dynamic(heap, first, n);
-                }
+                crate::descriptor::null_dynamic_batch(nulled);
+                crate::descriptor::release_dynamic_batch(&dynamic);
                 if !held.0.is_empty() {
                     crate::host::retire(held.0);
                 }
@@ -1544,7 +1538,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let view = host.mirror_for_pass(index, heap.handle(index)?)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
@@ -5412,17 +5406,21 @@ impl State {
     /// constant buffers ([`State::constants_in_place`]): its constant buffers
     /// are in title memory in place, the card's to read where they are, with
     /// nothing to refresh (as for a fresh table's, `constant_raw_at`).
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool, kept: bool) {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
-        };
-        let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
-            return;
-        };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
-        };
+    #[allow(clippy::too_many_arguments)]
+    fn table_entry(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        handle: u64,
+        kind: ResourceType,
+        kept: bool,
+        frame: u64,
+        entry_quick: bool,
+        stores: bool,
+        tested_depth: usize,
+        now: &mut MemoStamp,
+    ) {
         // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Made from this record already, as `mirror` would find first, and
@@ -5431,37 +5429,30 @@ impl State {
         // the view made each time). Most entries of most draws (105,925 of
         // 185,417 a frame, play-1127-1026), each a view looked up and copied
         // for nothing (4 % of the translating threads' time).
-        if !(kept && u.kind == ResourceType::Cbv)
-            && memo_on()
-            && crate::toggled!("VICTORY_ENTRY_QUICK")
+        if !(kept && kind == ResourceType::Cbv)
+            && entry_quick
             && host.made_from(index, words)
-            && let Some(texture) = self.entry_done(list, u.kind, words)
+            && let Some(texture) = self.entry_done(*now, kind, words, stores, tested_depth)
         {
-            if texture {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
-            }
+            host.tabled_in(index, texture, frame);
             return;
         }
         // The host slot is made every time (other threads make and unmake
         // slots too); only what `readable` does is remembered.
         if let Some(view) = host.mirror(index, handle, true) {
-            if kept && u.kind == ResourceType::Cbv {
+            if kept && kind == ResourceType::Cbv {
                 crate::port_cbv::in_place(match view {
                     View::Constant(_, size) => size,
                     _ => 0,
                 });
-                host.slot_tabled(index);
+                host.tabled_in(index, false, frame);
                 return;
             }
-            self.entry_readable(list, u.kind, handle, words, &view);
+            self.entry_readable(list, kind, handle, words, &view);
+            now.epoch = list.epoch();
+            now.copies = crate::shadow::copies_changed();
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
-            }
+            host.tabled_in(index, crate::descriptor::host::is_texture_view(&view), frame);
         }
     }
 
@@ -5584,15 +5575,22 @@ impl State {
     /// Whether this list went through the record `words` at `handle` for
     /// the same reader with nothing changed since ([`State::entry_readable`]'s
     /// memo, counted as found): then whether its view is a texture's.
-    fn entry_done(&mut self, list: &HostList, kind: ResourceType, words: [u32; 3]) -> Option<bool> {
-        let tested = TESTED_DEPTH.get();
-        let key = (words, kind, STORES.get(), tested.0);
+    #[inline]
+    fn entry_done(
+        &mut self,
+        now: MemoStamp,
+        kind: ResourceType,
+        words: [u32; 3],
+        stores: bool,
+        tested_depth: usize,
+    ) -> Option<bool> {
+        let key = (words, kind, stores, tested_depth);
         let &(stamp, depth, texture) = self.entries_ready.get(&key)?;
-        if stamp != MemoStamp::now(list) {
+        if stamp != now {
             return None;
         }
         if depth {
-            TESTED_DEPTH.set((tested.0, true));
+            TESTED_DEPTH.set((tested_depth, true));
         }
         memo_count(Memo::Entry, true);
         Some(texture)
@@ -5742,10 +5740,54 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute, selected_slot(&kept_mask, group.slot));
+        if !plan.direct.is_empty() {
+            let mut now = MemoStamp::now(list);
+            let frame = now.moment >> 32;
+            let entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
+            let stores = STORES.get();
+            let tested_depth = TESTED_DEPTH.get().0;
+            let mut last: (usize, Option<(u64, &'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>) =
+                (usize::MAX, None);
+            for &(g, e) in &plan.direct {
+                let group = &plan.groups[g];
+                if selected_slot(&fresh, group.slot) {
+                    continue;
+                }
+                if last.0 != g {
+                    let resolved = self
+                        .roots_ref(compute)
+                        .get(usize::from(group.slot))
+                        .and_then(|root| match *root {
+                            Root::Table(table) => {
+                                let heap = self.heap_of(table)?;
+                                let host = heap.host()?;
+                                Some((table, heap, host))
+                            }
+                            _ => None,
+                        });
+                    last = (g, resolved);
+                }
+                let Some((table, heap, host)) = last.1 else {
+                    continue;
+                };
+                let u = &group.entries[e];
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(index) = heap.index(handle) else {
+                    continue;
+                };
+                self.table_entry(
+                    list,
+                    host,
+                    index,
+                    handle,
+                    u.kind,
+                    selected_slot(&kept_mask, group.slot),
+                    frame,
+                    entry_quick,
+                    stores,
+                    tested_depth,
+                    &mut now,
+                );
             }
         }
         let mut made = Few::default();
@@ -6960,10 +7002,10 @@ impl MemoStamp {
 /// Root views kept by a list ([`State::root_view_ready`]).
 const ROOT_VIEWS_KEPT: usize = 16;
 
-/// A table entry as [`readable`] goes by it: its record words (the first two
-/// as one), the kind the shader reads it as, whether the shader stores, and
+/// A table entry as [`readable`] goes by it: its record words (`[a, b]` as
+/// one `u64`, `c` packed with `kind` and `stores` in the second `u64`), and
 /// the depth target the draw only tests.
-type EntryKey = (u64, u32, ResourceType, bool, usize);
+type EntryKey = (u64, u64, usize);
 
 /// The table entries [`readable`] went through in a list
 /// ([`State::entry_readable`]): when, whether that read the tested depth
@@ -6988,8 +7030,16 @@ impl EntriesReady {
     /// entries: a map with no more room keeps it from list to list.
     const ROOM: usize = 28_672;
 
+    #[inline]
     fn key(([a, b, c], kind, stores, tested): ([u32; 3], ResourceType, bool, usize)) -> EntryKey {
-        (u64::from(a) << 32 | u64::from(b), c, kind, stores, tested)
+        let kind_bits = match kind {
+            ResourceType::Cbv => 0u64,
+            ResourceType::Srv => 1u64,
+            ResourceType::Uav => 2u64,
+            ResourceType::Sampler => 3u64,
+            ResourceType::Other(v) => 4u64 | (u64::from(v) << 3),
+        };
+        (u64::from(a) << 32 | u64::from(b), u64::from(c) | (kind_bits << 32) | (u64::from(stores) << 43), tested)
     }
 
     fn get(&self, key: &([u32; 3], ResourceType, bool, usize)) -> Option<&(MemoStamp, bool, bool)> {

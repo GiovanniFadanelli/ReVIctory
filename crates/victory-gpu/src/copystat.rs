@@ -140,7 +140,7 @@ const COUNTERS: usize = 80;
 struct Bank<const N: usize>([AtomicU64; N]);
 
 /// The sets.
-const BANKS: usize = 32;
+const BANKS: usize = 128;
 
 static COUNT: [Bank<COUNTERS>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; COUNTERS]) }; BANKS];
 
@@ -391,16 +391,103 @@ fn block_class(size: usize) -> usize {
     }
 }
 
+/// Flush threshold for per-thread small-block deltas into [`OWN`].
+///
+/// Kept small enough that the periodic memory line stays accurate while
+/// cutting atomic RMWs in the global allocator by ~64x.
+const OWN_FLUSH: u32 = 64;
+
+/// Per-thread batch of wrapping deltas for small blocks in [`OWN`]:
+/// `[class0_bytes, class1_bytes, class0_count, class1_count]`.
+/// Uses `const` initialization with no `Drop` so TLS access inside
+/// [`GlobalAlloc`] never allocates or registers a thread-exit destructor.
+struct OwnBatch {
+    ops: std::cell::Cell<u32>,
+    delta: [std::cell::Cell<u64>; 4],
+}
+
+impl OwnBatch {
+    const fn new() -> Self {
+        Self {
+            ops: std::cell::Cell::new(0),
+            delta: [const { std::cell::Cell::new(0) }; 4],
+        }
+    }
+
+    #[inline]
+    fn flush(&self) {
+        const SLOTS: [usize; 4] = [0, 1, 4, 5];
+        let own = &OWN[bank()].0;
+        for (i, &slot) in SLOTS.iter().enumerate() {
+            let d = self.delta[i].replace(0);
+            if d != 0 {
+                own[slot].fetch_add(d, Relaxed);
+            }
+        }
+        self.ops.set(0);
+    }
+}
+
+thread_local!(static OWN_BATCH: OwnBatch = const { OwnBatch::new() });
+
+#[inline]
 fn own(size: usize, made: bool) {
     let class = block_class(size);
-    let own = &OWN[bank()].0;
-    if made {
-        own[class].fetch_add(size as u64, Relaxed);
-        own[4 + class].fetch_add(1, Relaxed);
-    } else {
-        own[class].fetch_sub(size as u64, Relaxed);
-        own[4 + class].fetch_sub(1, Relaxed);
+    let bytes = if made { size as u64 } else { (size as u64).wrapping_neg() };
+    let count = if made { 1u64 } else { u64::MAX };
+    // Large blocks (>= 64 KiB) are rare and worth reflecting immediately.
+    if class >= 2 {
+        let own = &OWN[bank()].0;
+        own[class].fetch_add(bytes, Relaxed);
+        own[4 + class].fetch_add(count, Relaxed);
+        return;
     }
+    if OWN_BATCH
+        .try_with(|b| {
+            b.delta[class].set(b.delta[class].get().wrapping_add(bytes));
+            b.delta[2 + class].set(b.delta[2 + class].get().wrapping_add(count));
+            let ops = b.ops.get() + 1;
+            if ops >= OWN_FLUSH {
+                b.flush();
+            } else {
+                b.ops.set(ops);
+            }
+        })
+        .is_err()
+    {
+        let own = &OWN[0].0;
+        own[class].fetch_add(bytes, Relaxed);
+        own[4 + class].fetch_add(count, Relaxed);
+    }
+}
+
+#[inline]
+fn own_realloc(old_size: usize, new_size: usize) {
+    let old_class = block_class(old_size);
+    let new_class = block_class(new_size);
+    if old_class == new_class && old_class < 2 {
+        let diff = (new_size as u64).wrapping_sub(old_size as u64);
+        if diff == 0 {
+            return;
+        }
+        if OWN_BATCH
+            .try_with(|b| {
+                b.delta[old_class].set(b.delta[old_class].get().wrapping_add(diff));
+                let ops = b.ops.get() + 1;
+                if ops >= OWN_FLUSH {
+                    b.flush();
+                } else {
+                    b.ops.set(ops);
+                }
+            })
+            .is_err()
+        {
+            OWN[0].0[old_class].fetch_add(diff, Relaxed);
+        }
+        return;
+    }
+    own(old_size, false);
+    own(new_size, true);
 }
 
 /// Our own blocks of [`BIG`] bytes and more alive now: where each is (0:
@@ -490,8 +577,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             moved = unsafe { crate::bigalloc::realloc(at, layout, size) };
         }
         if !moved.is_null() {
-            own(layout.size(), false);
-            own(size, true);
+            own_realloc(layout.size(), size);
             big(at, layout.size(), false);
             big(moved, size, true);
         }

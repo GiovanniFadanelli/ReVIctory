@@ -112,6 +112,11 @@ struct Entry {
 /// is never told anything with it held (it may hold its own locks and ask
 /// to read through the table).
 static TABLE: LazyLock<RwLock<BTreeMap<usize, Entry>>> = LazyLock::new(Default::default);
+/// Epoch incremented before (even -> odd) and after (odd -> even) every
+/// [`table_mut`] write lock: lets single-page [`read_write`] serve cached
+/// lookups from TLS without touching `TABLE`'s global RwLock or walking its
+/// `BTreeMap`.
+static TABLE_EPOCH: AtomicU64 = AtomicU64::new(2);
 /// Whether the table ever showed a page: the hot paths' way out.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -119,14 +124,91 @@ fn table() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Entry>> {
     TABLE.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn table_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Entry>> {
-    TABLE.write().unwrap_or_else(|e| e.into_inner())
+struct TableMut(std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Entry>>);
+
+impl std::ops::Deref for TableMut {
+    type Target = BTreeMap<usize, Entry>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TableMut {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for TableMut {
+    fn drop(&mut self) {
+        // Odd -> even before releasing `TABLE`: any reader that runs after
+        // this write lock drops observes the new even epoch.
+        TABLE_EPOCH.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn table_mut() -> TableMut {
+    let guard = TABLE.write().unwrap_or_else(|e| e.into_inner());
+    // Even -> odd while mutating: concurrent TLS readers fall back to `TABLE`.
+    TABLE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    TableMut(guard)
+}
+
+const SOFT_CACHE_LEN: usize = 512;
+
+struct SoftCacheSlot {
+    page: usize,
+    epoch: u64,
+    section: std::sync::Weak<super::Section>,
+    index: usize,
+    /// Non-zero once `Section::window(index, 1)` succeeded for this committed
+    /// slice (monotonic for the lifetime of `section`).
+    window_at: usize,
+}
+
+impl Default for SoftCacheSlot {
+    fn default() -> Self {
+        Self {
+            page: usize::MAX,
+            epoch: 0,
+            section: std::sync::Weak::new(),
+            index: 0,
+            window_at: 0,
+        }
+    }
+}
+
+#[inline]
+fn soft_cache_index(page: usize) -> usize {
+    let p = page / PAGE;
+    (p ^ (p >> 9)) & (SOFT_CACHE_LEN - 1)
+}
+
+fn soft_cache_put(slot_idx: usize, page: usize, epoch: u64, slice: &Slice, window_at: usize) {
+    SOFT_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            let slots = cache.get_or_insert_with(|| {
+                (0..SOFT_CACHE_LEN).map(|_| SoftCacheSlot::default()).collect::<Vec<_>>().into_boxed_slice()
+            });
+            slots[slot_idx] = SoftCacheSlot {
+                page,
+                epoch,
+                section: std::sync::Arc::downgrade(&slice.section),
+                index: slice.index,
+                window_at,
+            };
+        }
+    });
 }
 
 thread_local! {
     /// This thread holds [`TABLE`] for a change: a fault now is not one to
     /// take here (it would wait for itself).
     static CHANGING: Cell<bool> = const { Cell::new(false) };
+    /// Direct-mapped TLS cache for single-page [`read_write`] hits, validated
+    /// by [`TABLE_EPOCH`] and holding `Weak<Section>` so sections drop
+    /// immediately when freed.
+    static SOFT_CACHE: std::cell::RefCell<Option<Box<[SoftCacheSlot]>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Since the copier's last line, by index: 0 pages changed in the table,
@@ -730,9 +812,7 @@ impl Slow {
 
 /// The table, for a change of the pages `at`: none of them being mapped by
 /// another thread ([`Entry::busy`]).
-fn free_of(
-    at: impl Iterator<Item = usize> + Clone,
-) -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Entry>> {
+fn free_of(at: impl Iterator<Item = usize> + Clone) -> TableMut {
     let mut slow = Slow::new("a change of the table");
     loop {
         let table = table_mut();
@@ -1654,14 +1734,63 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
     if within + len > PAGE {
         return false;
     }
-    let Some(slice) = table().get(&page).map(|e| e.slice.clone()) else {
-        return false;
+    let slot_idx = soft_cache_index(page);
+    let epoch = TABLE_EPOCH.load(Ordering::Acquire);
+    let mut cached = None;
+    if epoch & 1 == 0 {
+        SOFT_CACHE.with(|cell| {
+            if let Ok(cache) = cell.try_borrow()
+                && let Some(slots) = cache.as_ref()
+            {
+                let s = &slots[slot_idx];
+                if s.epoch == epoch
+                    && s.page == page
+                    && let Some(section) = s.section.upgrade()
+                {
+                    cached = Some((section, s.index, s.window_at));
+                }
+            }
+        });
+    }
+    if let Some((_section, _index, window_at)) = &cached
+        && *window_at != 0
+    {
+        // SAFETY: `_section` keeps the permanent section window alive and
+        // `window_at` came from `Section::window(index, 1)` (committed,
+        // `within + len <= PAGE`).
+        unsafe {
+            let at = (*window_at as *mut u8).add(within);
+            if write {
+                std::ptr::copy_nonoverlapping(host, at, len);
+            } else {
+                std::ptr::copy_nonoverlapping(at, host, len);
+            }
+        }
+        return true;
+    }
+    let was_cached = cached.is_some();
+    let (slice, cache_epoch) = match cached {
+        Some((section, index, _)) => (Slice { section, index }, Some(epoch)),
+        None => {
+            let table = table();
+            let Some(slice) = table.get(&page).map(|e| e.slice.clone()) else {
+                return false;
+            };
+            let e = TABLE_EPOCH.load(Ordering::Acquire);
+            drop(table);
+            (slice, (e & 1 == 0).then_some(e))
+        }
     };
     let committed = super::on_wine()
         || slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64)
             & 1
             != 0;
     if !write && !committed {
+        if !was_cached
+            && let Some(e) = cache_epoch
+        {
+            soft_cache_put(slot_idx, page, e, &slice, 0);
+        }
         // Never written anywhere: zeros.
         count(12, 1);
         // SAFETY: the caller's `len` writable bytes.
@@ -1680,7 +1809,12 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
         }
     };
     match slice.section.window(slice.index, 1) {
-        Some(at) => copy(at as *mut u8),
+        Some(at) => {
+            if let Some(e) = cache_epoch {
+                soft_cache_put(slot_idx, page, e, &slice, at);
+            }
+            copy(at as *mut u8);
+        }
         None => match super::View::map(&slice, 1) {
             Some(mut view) => copy(view.bytes().as_mut_ptr()),
             None => return false,
