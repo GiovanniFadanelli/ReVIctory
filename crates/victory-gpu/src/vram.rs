@@ -219,6 +219,23 @@ pub(crate) fn repack_on() -> bool {
     crate::toggled!("VICTORY_POOL_REPACK")
 }
 
+/// From what share of the budget, in percent, sparse blocks are repacked
+/// and evacuated ([`repack_order`], [`evacuation`]; `VICTORY_POOL_REPACK_FROM`,
+/// 80; 30 to 95). Below it their holes stayed for good: with the policy's
+/// line lowered (`VICTORY_VRAM_TARGET_PERCENT=70`) the card rode at 77 % with
+/// 815 MB of holes in its blocks of textures, 502 MB of them in blocks under
+/// half full (run B3, 2026-12-01): memory the card held for nothing.
+fn repack_from() -> u64 {
+    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        std::env::var("VICTORY_POOL_REPACK_FROM")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|p| (30..=95).contains(p))
+            .unwrap_or(80)
+    })
+}
+
 /// Since the start: copies moved out of sparse blocks ([`repack_order`]),
 /// their bytes, and the blocks so emptied.
 pub(crate) static REPACKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -250,7 +267,7 @@ pub(crate) fn repack_order(
     sparse_holes: u64,
     most: u64,
 ) -> (Vec<usize>, u64) {
-    if budget == 0 || u128::from(used) * 100 < u128::from(budget) * 80 || sparse_holes < 4 * block {
+    if budget == 0 || u128::from(used) * 100 < u128::from(budget) * u128::from(repack_from()) || sparse_holes < 4 * block {
         return (Vec::new(), 0);
     }
     let mut movable = vec![0u64; live.len()];
@@ -296,7 +313,7 @@ pub(crate) fn repack_order(
 /// line (`resource::block_census`) says how much of them nothing holds.
 pub(crate) fn evacuation(budget: u64, used: u64, sparse_holes: u64, block: u64, percent: u64) -> Option<Plan> {
     let line = budget / 100 * percent;
-    if budget == 0 || used > line || u128::from(used) * 100 < u128::from(budget) * 80 || sparse_holes < 4 * block {
+    if budget == 0 || used > line || u128::from(used) * 100 < u128::from(budget) * u128::from(repack_from()) || sparse_holes < 4 * block {
         return None;
     }
     Some(Plan { idle_ms: 5_000, most: (sparse_holes / 2).min(4 * block), drain: true, empties_only: true })

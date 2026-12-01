@@ -591,11 +591,36 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 /// instead of 36; filling them costs the CPU what it did.
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
+/// [`window_room_for`], which this comes before; or up to another share of
+/// it ([`window_mapped_share`]).
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    })
+}
+
+/// Up to what share of the card's budget, in percent, windows are made in
+/// card memory the CPU maps (`VICTORY_WINDOWS_BAR_PERCENT`, 80).
+///
+/// What decides where a window's bytes are is the PC's memory against the
+/// card's. A window in the PC's memory is a second copy of title memory
+/// there; in the card's it is none (the CPU writes it through the bus). A
+/// texture's copy on the card is a copy of title memory that stays in the PC's
+/// memory either way, so letting one go costs no memory of the PC's: it is
+/// made again from title memory when a slot shows it. At 80 % of the budget,
+/// with the textures the residency policy keeps up to 85-93 %, almost no window
+/// went to the card while playing (11.4-12.7 GB of 13.6 in use; 3.6-4.4 GB of
+/// windows in the PC's memory of 32 GB, which paged). Above the policy's line
+/// (85 %) the windows in card memory make it let go of textures instead.
+fn window_mapped_share() -> u64 {
+    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_BAR_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|p| (10..=95).contains(p))
+            .unwrap_or(80)
     })
 }
 
@@ -611,7 +636,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_mapped_share()
     {
         return None;
     }

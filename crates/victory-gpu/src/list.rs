@@ -122,6 +122,10 @@ struct List {
     uploads: std::sync::Mutex<Vec<Upload>>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
+    /// Reset with no host list (`VICTORY_LIST_LAZY=2`): the first call that
+    /// asks for one ([`host_list`]) takes it from the pool.
+    #[cfg(windows)]
+    wants_host: std::sync::atomic::AtomicBool,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -185,8 +189,14 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
-    // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time, and only a recording asks for its host list first.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.is_none() && list.wants_host.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        // Open and reset already (`recycle`), or new.
+        list.host = fresh_list();
+    }
+    list.host.as_ref()
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -258,6 +268,42 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a submitted title list is left without a host list until the
+/// title resets it (`VICTORY_LIST_LAZY=1`; off: it gets a new one, closed,
+/// at once, as before).
+///
+/// A host list's allocator holds the driver's command memory from its
+/// first recording on, a megabyte at least on this driver (measured: 1.08
+/// MB a list made open, 0.08 MB a list made closed), and keeps it through
+/// every reset. Every title list held one from its submission to its next
+/// reset, used or not: 2,117 host lists alive, 2.1 GB of command memory,
+/// with some 230 lists recorded a frame (run R0, 2026-12-01). Taken at the
+/// reset instead, the lists that ran wait in the pool ([`fresh_list`],
+/// bounded) and are shared by the title lists that are recorded.
+#[cfg(windows)]
+fn lazy_hosts() -> bool {
+    lazy_level() >= 1
+}
+
+/// `VICTORY_LIST_LAZY`: 0 (unset) as before; 1 a host list at the title's
+/// reset ([`lazy_hosts`]); 2 at the first call of the recording after it
+/// (a list reset and left unrecorded for a while holds none).
+#[cfg(windows)]
+fn lazy_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| std::env::var("VICTORY_LIST_LAZY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// The most host lists kept in the pool (`VICTORY_LIST_IDLE_MOST`, 512):
+/// each holds a megabyte or more of the driver's command memory.
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LIST_IDLE_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(IDLE_MOST.0)
+    })
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -285,12 +331,24 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2000 == 0 {
+            let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            tracing::info!(
+                pooled = idle.0.len(),
+                pooled_scratch_mb = idle.1 >> 20,
+                most = idle_most(),
+                "host lists that have run, kept for the next recording (VICTORY_LIST_IDLE_MOST)"
+            );
+        }
+    }
     for (i, Detached(taken)) in lists.into_iter().enumerate() {
         let Taken { host, _uploads, _state } = *taken;
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -298,7 +356,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
@@ -331,6 +389,11 @@ fn cut(this: This, wait: ValueWait) {
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let Some(current) = list.host.as_ref() else {
+        // Reset and nothing recorded yet (`VICTORY_LIST_LAZY=2`): a wait
+        // before any work, as with an untouched host list.
+        if list.wants_host.load(std::sync::atomic::Ordering::Acquire) {
+            list.gate.push(wait);
+        }
         return;
     };
     if current.untouched() {
@@ -445,16 +508,20 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = (if lazy_hosts() {
+            list.host.take()
+        } else {
+            let Some(fresh) = fresh_list() else {
+                continue;
+            };
+            // A new host list is open; the title's next call on its list is
+            // a reset, which wants it closed.
+            fresh.close();
+            list.host.replace(fresh)
+        }) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -517,17 +584,26 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
+        let fresh = if lazy_hosts() {
+            None
+        } else {
+            let Some(fresh) = fresh_list() else {
+                continue;
+            };
+            // A new host list is open; the title's next call on its list is
+            // a reset, which wants it closed.
+            fresh.close();
+            Some(fresh)
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let taken = match fresh {
+                Some(fresh) => (*list).host.replace(fresh),
+                None => (*list).host.take(),
+            };
+            let Some(host) = taken else {
                 continue;
             };
             let uploads =
@@ -656,6 +732,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
             }
         }),
         #[cfg(windows)]
+        wants_host: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
@@ -726,6 +804,22 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // Left without a host list at its submission ([`lazy_hosts`]): one
+        // from the pool now, closed as the reset below wants it; with
+        // `VICTORY_LIST_LAZY=2` at the recording's first call instead, and
+        // only the title's state is reset here.
+        if list.host.is_none() {
+            if lazy_level() >= 2 {
+                list.wants_host.store(true, std::sync::atomic::Ordering::Release);
+                list.state.lock().unwrap_or_else(|e| e.into_inner()).reset(pipeline);
+                crate::pipeline::bound(pipeline);
+                return S_OK;
+            }
+            if let Some(fresh) = fresh_list() {
+                fresh.close();
+                list.host = Some(fresh);
+            }
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
