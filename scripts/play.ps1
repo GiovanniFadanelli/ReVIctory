@@ -215,6 +215,10 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
+    # The list translators at "above normal" (two A/B runs of 7 min, 2026-12-02, standing, 9800X3D SMT on: their
+    # time 264/245 -> 185/190 thread-ms a frame, submitted lists late 549/138 -> 60/29 ms a frame, the longest
+    # list 32/27 -> 23/22 ms; frame time the same at the 30 fps cap, p90 no worse).
+    $settings.VICTORY_LIST_PRIORITY = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
     $settings.VICTORY_PIPELINE_WAIT_MS = '50'; $settings.VICTORY_PIPELINE_BOOK = '1'
     $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'
