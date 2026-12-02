@@ -378,6 +378,8 @@ pub(crate) struct Recording {
     /// microseconds its threads waited for locks meanwhile ([`WAITED`]).
     work: AtomicU64,
     waited: AtomicU64,
+    /// Diagnostics: microseconds and calls per op (`OPS`), for [`LONGEST`].
+    ops: Mutex<[[u64; 2]; OPS]>,
     /// Claimed once by an R2 `SubmissionPrep` (prevents background inspection
     /// if the same recording is ever submitted twice without reset).
     prep_claimed: AtomicBool,
@@ -389,7 +391,7 @@ pub(crate) struct Recording {
 /// took over [`LONG_LIST_US`]. A recording is translated by one thread at a
 /// time, in order: such a list is what the submitting thread waits for
 /// while the other threads have nothing to do.
-static LONGEST: Mutex<Longest> = Mutex::new(Longest { busy: 0, calls: 0, span: 0, work: 0, waited: 0, kind: 0 });
+static LONGEST: Mutex<Longest> = Mutex::new(Longest { busy: 0, calls: 0, span: 0, work: 0, waited: 0, kind: 0, ops: [[0; 3]; 6] });
 
 /// What [`LONGEST`] keeps of a recording: microseconds translating, calls,
 /// microseconds from its first words to its end, draws and dispatches,
@@ -403,6 +405,29 @@ struct Longest {
     work: u64,
     waited: u64,
     kind: u32,
+    /// Diagnostics: its costliest ops (op, microseconds, calls).
+    ops: [[u64; 3]; 6],
+}
+
+/// Ops there are room for in the per-op times (`Plain` and those after it).
+const OPS: usize = 64;
+
+/// A name for an op, for the log.
+fn op_name(op: u64) -> &'static str {
+    const PLAIN: [&str; 28] = [
+        "topology", "stencil_ref", "depth_bounds", "compute_table", "graphics_table", "compute_constant",
+        "graphics_constant", "compute_view", "graphics_view", "set_pipeline", "draw", "draw_indexed", "dispatch",
+        "dispatch_x", "dispatch_mesh", "dispatch_mesh_x", "copy_buffer", "copy_resource", "copy_resource_x",
+        "copy_memory", "resolve", "resolve_queries", "execute_indirect", "write32", "write64", "wait_value",
+        "wait_value64", "sync",
+    ];
+    const AFTER: [&str; 17] = [
+        "reset", "close", "upload", "barrier", "barrier_groups", "viewports", "scissors", "blend_factor", "heaps",
+        "compute_constants", "graphics_constants", "index_buffer", "vertex_buffers", "targets", "clear_rtv",
+        "clear_dsv", "copy_texture",
+    ];
+    let end = Plain::END as u64;
+    if op < end { PLAIN.get(op as usize).copied().unwrap_or("?") } else { AFTER.get((op - end) as usize).copied().unwrap_or("other") }
 }
 static LONG_LISTS: AtomicU64 = AtomicU64::new(0);
 const LONG_LIST_US: u64 = 8_000;
@@ -450,6 +475,7 @@ impl Recording {
             began: AtomicU64::new(0),
             work: AtomicU64::new(0),
             waited: AtomicU64::new(0),
+            ops: Mutex::new([[0; 2]; OPS]),
             prep_claimed: AtomicBool::new(false),
         }
     }
@@ -499,6 +525,15 @@ impl Recording {
         let span = micros_now().saturating_sub(self.began.load(Relaxed));
         let mut longest = held(&LONGEST);
         if busy > longest.busy {
+            let mut top = [[0u64; 3]; 6];
+            if cfg!(feature = "diagnostics") {
+                let ops = held(&self.ops);
+                let mut all: Vec<[u64; 3]> = (0..OPS).filter(|&o| ops[o][1] > 0).map(|o| [o as u64, ops[o][0], ops[o][1]]).collect();
+                all.sort_unstable_by(|a, b| b[1].cmp(&a[1]));
+                for (t, a) in top.iter_mut().zip(all) {
+                    *t = a;
+                }
+            }
             *longest = Longest {
                 busy,
                 calls: self.calls.load(Relaxed),
@@ -506,6 +541,7 @@ impl Recording {
                 work: self.work.load(Relaxed),
                 waited: self.waited.load(Relaxed),
                 kind: self.kind,
+                ops: top,
             };
         }
     }
@@ -550,7 +586,15 @@ impl Recording {
             }
             let waited = WAITED.get();
             let Chunk { words: stream, external } = chunk;
-            let (calls, closed, work) = translate(back, &stream, external, || self.abandoned.load(Acquire));
+            let mut ops = [[0u64; 2]; OPS];
+            let (calls, closed, work) = translate(back, &stream, external, || self.abandoned.load(Acquire), &mut ops);
+            if cfg!(feature = "diagnostics") {
+                let mut mine = held(&self.ops);
+                for (m, o) in mine.iter_mut().zip(ops) {
+                    m[0] += o[0];
+                    m[1] += o[1];
+                }
+            }
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
             let us = began.elapsed().as_micros() as u64;
@@ -712,7 +756,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
          submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; \
-         of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end), \
+         of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end; its costliest calls: {}), \
          {:.2} lists over {} ms a frame; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
          on these threads (all of them, per frame): {}; {}; read backs given a buffer let go of before {} of {} since the start (VICTORY_READ_BACK_POOL), \
          copies of textures back asked for during a change of mapping, not waited for, {} (VICTORY_TEXBACK_NOWAIT); \
@@ -741,6 +785,7 @@ pub(crate) fn line(frames: f64) {
             _ => "other",
         },
         longest.span as f64 / 1000.0,
+        longest.ops.iter().filter(|o| o[2] > 0).map(|o| format!("{} {:.1} ms {}x", op_name(o[0]), o[1] as f64 / 1e6, o[2])).collect::<Vec<_>>().join(", "),
         LONG_LISTS.swap(0, Relaxed) as f64 / frames,
         LONG_LIST_US / 1000,
         crate::draw::memo_line(frames),
@@ -1132,11 +1177,24 @@ fn translate(
     stream: &[u64],
     external: Option<crate::external::Work>,
     left: impl Fn() -> bool,
+    ops: &mut [[u64; 2]; OPS],
 ) -> (u64, bool, u64) {
     let (mut i, mut calls, mut closed, mut work) = (0, 0, false, 0);
     let mut skip = left();
+    // Diagnostics: each call's time goes to its op (measured from its start
+    // to the next call's).
+    let timed_ops = cfg!(feature = "diagnostics");
+    let mut last: Option<(usize, std::time::Instant)> = None;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if timed_ops {
+            let now = std::time::Instant::now();
+            if let Some((o, t)) = last {
+                ops[o][0] += now.duration_since(t).as_nanos() as u64;
+                ops[o][1] += 1;
+            }
+            last = Some(((op as usize).min(OPS - 1), now));
+        }
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
@@ -1244,6 +1302,10 @@ fn translate(
         crate::external::record_into(list, ext_work);
         calls += 1;
         work += 1;
+    }
+    if let Some((o, t)) = last {
+        ops[o][0] += t.elapsed().as_nanos() as u64;
+        ops[o][1] += 1;
     }
     (calls, closed, work)
 }
