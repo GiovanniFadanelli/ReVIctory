@@ -219,6 +219,10 @@ if ($Fast -or $Cbv) {
     # time 264/245 -> 185/190 thread-ms a frame, submitted lists late 549/138 -> 60/29 ms a frame, the longest
     # list 32/27 -> 23/22 ms; frame time the same at the 30 fps cap, p90 no worse).
     $settings.VICTORY_LIST_PRIORITY = '1'
+    # With them so, the submitting thread no longer gets a core of its own (two A/B runs, 2026-12-02, standing:
+    # with the core p90 +4.2 / +2.7 ms, mean +1.8 / +1.2 ms, the card idle 3.6 / 2.4 against 2.8 / 1.5 ms a frame).
+    # Not yet measured while driving, where the core was first given: -More @{VICTORY_LANE_CORE='1'} gives it back.
+    $settings.VICTORY_LANE_CORE = '0'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
     $settings.VICTORY_PIPELINE_WAIT_MS = '50'; $settings.VICTORY_PIPELINE_BOOK = '1'
     $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'
