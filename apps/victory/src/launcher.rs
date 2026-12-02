@@ -706,7 +706,38 @@ fn kept() -> Choices {
 
 /// Shows the launcher until it is closed.
 pub(crate) fn run() -> Result<()> {
+    #[cfg(feature = "diagnostics")]
+    if std::env::var_os("VICTORY_LAUNCHER_AUTOPLAY").is_some_and(|v| v == "1") {
+        return autoplay();
+    }
     window::run()
+}
+
+/// Diagnostics builds, `VICTORY_LAUNCHER_AUTOPLAY=1`: plays at once, without
+/// the window, with what the launcher kept (`launcher.txt`), and the caller's
+/// own `VICTORY_*` variables over those (scripted keys, A/B switches), for
+/// runs nobody watches. Waits for the game and returns its code.
+#[cfg(feature = "diagnostics")]
+fn autoplay() -> Result<()> {
+    let c = kept();
+    let game = Path::new(&c.exe);
+    let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
+    let home = home()?;
+    std::fs::create_dir_all(home.join("logs"))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    let here = here();
+    let mut env = job_env(Job::Play, &c, dir, &home, &here, stamp)?;
+    for (k, v) in std::env::vars() {
+        let upper = k.to_uppercase();
+        if upper.starts_with("VICTORY_") && upper != "VICTORY_LAUNCHER_AUTOPLAY" {
+            env.insert(upper, (k, v));
+        }
+    }
+    let mut cmd = play_command(&c, game, &env, &here)?;
+    let out = std::fs::File::create(home.join("logs").join("launcher-output.txt"))?;
+    cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    let code = cmd.spawn().context("the game could not be started")?.wait()?.code().unwrap_or(-1);
+    std::process::exit(code)
 }
 
 #[cfg(test)]
