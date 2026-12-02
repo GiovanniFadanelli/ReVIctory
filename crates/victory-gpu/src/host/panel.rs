@@ -523,6 +523,16 @@ impl Panel {
         let frame = crate::frame::current();
         if input::performance_mark() {
             tracing::info!(target: "victory_gpu::perf", frame, "PLAYER_MARK");
+            // Diagnostics builds: F4 also asks the frame recorder for a frame
+            // (as the menu's CAPTURE does), so a frame can be taken mid-drive.
+            #[cfg(feature = "diagnostics")]
+            if let Some(folder) = std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty()) {
+                let go = std::path::Path::new(&folder).join("go");
+                match std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&go, b"")) {
+                    Ok(()) => tracing::info!(file = %go.display(), "F4: the frame recorder's trigger written"),
+                    Err(e) => tracing::warn!(error = %e, file = %go.display(), "F4: the frame recorder's trigger not written"),
+                }
+            }
         }
         let counters = Counters::now();
         if let Some((before, previous)) = self.previous_present.replace((now, counters))
