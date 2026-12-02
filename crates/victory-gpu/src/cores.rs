@@ -401,6 +401,19 @@ fn list_priority() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_PRIORITY"))
 }
 
+/// Whether the list translators run at "highest" (`VICTORY_LIST_PRIORITY=2`,
+/// or `VICTORY_LIST_HIGHEST` named in `VICTORY_AB`), as the title's eight job
+/// workers do: at "above normal" one that woke still took the processor from
+/// a translator in the middle of a list.
+fn list_highest() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_HIGHEST") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIST_PRIORITY").is_ok_and(|v| v.trim() == "2"))
+}
+
 /// Whether the list translators prefer the processors the threads a frame
 /// waits for do not ([`fast_of`]: on a processor with two core complexes the
 /// other one) (`VICTORY_LIST_OTHER=1`; off: any processor, as before). With the
@@ -448,7 +461,7 @@ fn lists_settle() {
     use windows_sys::Win32::System::Threading::{SetThreadPriority, SetThreadSelectedCpuSets};
     // (With both off nothing was asked of the system before, nor is now.)
     static ASKED_FOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(list_priority() || list_other() || stage() >= 3 || ASKED_FOR.load(std::sync::atomic::Ordering::Relaxed)) {
+    if !(list_priority() || list_highest() || list_other() || stage() >= 3 || ASKED_FOR.load(std::sync::atomic::Ordering::Relaxed)) {
         return;
     }
     ASKED_FOR.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -458,7 +471,7 @@ fn lists_settle() {
         // SAFETY: a handle kept open, and the system's own set ids (none: all).
         unsafe {
             SetThreadSelectedCpuSets(thread as _, if own.is_empty() { std::ptr::null() } else { own.as_ptr() }, own.len() as u32);
-            SetThreadPriority(thread as _, i32::from(list_priority()));
+            SetThreadPriority(thread as _, if list_highest() { 2 } else { i32::from(list_priority()) });
         }
     }
 }
