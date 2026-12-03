@@ -1,12 +1,12 @@
 # Community changes merged onto v0.2.0 (December 2026)
 
 This page documents **every change** this branch adds on top of
-ReTerryDavis/ReVIctory `main` (`ea1c570`, v0.2.0 + the follow-ups of
-2026-12-03). It started as a local play build on top of `925ac0a` (the `main`
+ReTerryDavis/ReVIctory `main` (`ea330ad`, v0.3.0). It started as a local play build on top of `925ac0a` (the `main`
 of 2026-11-30). That build was played on a Ryzen 7 9800X3D + RX 9070 XT +
 32 GB PC through 2026-12-01 → 2026-12-03, then merged onto `main` (`631b2ed`)
-for this pull request, and brought up to `ea1c570` the same day
-([second merge](#second-merge-main-ea1c570)).
+for this pull request, and brought up to `ea1c570`
+([second merge](#second-merge-main-ea1c570)) and to v0.3.0
+([third merge](#third-merge-main-ea330ad-v030)) the same day.
 
 Every commit keeps its original author. Where a change already has its own
 pull request upstream, that PR is named, so maintainers can take this branch
@@ -70,12 +70,13 @@ around doors.
 
 - **Output resolution decoupled from FSR 4** (`66a6880`):
   - `VICTORY_OUTPUT` sets the PC upscaler's output size (default 3840x2160).
-  - The launcher has a new **Output resolution** row on the Graphics tab, and
-    `scripts/play.ps1` a new `-Output` argument.
+  - `scripts/play.ps1` has a new `-Output` argument.
   - At 2560x1440 the 1080p console HUD is no longer oversized, and the GPU
     load is less than half of 4K.
-  - The upscaler row's labels show the render and output heights for the
-    chosen output.
+  - v0.3.0 (`33ce87f`) added the same switch upstream, with more sizes,
+    ultrawide and its own launcher row. The [third merge](#third-merge-main-ea330ad-v030)
+    keeps upstream's version of the output patch and the launcher row; what
+    is left of `66a6880` here is `-Output` and its other changes below.
 - **Frame generation camera** (`09bba5a`, `crates/victory-gpu/src/framegen.rs`):
   FidelityFX `PrepareV2` now gets the decoded 3D view's camera vectors, a
   non-zero meters scale, and camera-cut detection. Before, it saw a static
@@ -241,7 +242,6 @@ are unchanged.
 
 | Switch | Default | Effect |
 |---|---|---|
-| `VICTORY_OUTPUT` | `3840x2160` | PC upscaler output size (launcher: Output resolution) |
 | `VICTORY_REFLECT_OUTDOORS` | `1` | `0`: title light only; `-1`: reflection bound everywhere |
 | `VICTORY_INDOOR_DIAG` | off | Indoor lighting telemetry (diagnosis only, ~20 % cost) |
 | `VICTORY_FFX_DEFER` | on | Defer FidelityFX context destruction until the GPU is done |
@@ -309,6 +309,25 @@ None of the switches this page lists were among those `4709d1d` removed. The
 four it removed that used to be off by default (`VICTORY_SHOW_AFTER`,
 `VICTORY_INDIRECT_WINDOW`, `VICTORY_CARD_REHASH_RUNS`, `VICTORY_JOIN_COPIES`)
 were the ones the launcher already turned on, so behaviour is unchanged.
+
+### Third merge: main `ea330ad` (v0.3.0)
+
+`main` gained six more commits by zeex64 on 2026-12-03 (`33ce87f`,
+`1183468`, `b86df54`, `7b1244d`, `3b96b19`, `ea330ad`): save profiles and an
+in-game account picker, `VICTORY_OUTPUT` / `VICTORY_ULTRAWIDE` output sizes,
+a hard affinity mask for list translators on the second CCD, Present-time
+figures on the FPS line, frame recorder / replay fixes, and the indirect
+argument clamp back on by default on every card (`1183468`: without it the
+water kept stale tiles on an RX 9070 XT). Merge commit below; five files
+conflicted. Where the two sides clash, `main` wins; this branch keeps only what sits beside upstream's code:
+
+| File | Resolution |
+|---|---|
+| `apps/victory/src/launcher/window.rs` | Both sides added an **Output resolution** row. Upstream's (13 sizes, native, ultrawide switch, render-size labels) is kept whole; this branch's row, its `OUTPUTS` table, HUD hints and frame-cap tooltip are dropped. |
+| `apps/victory/src/launcher/choices.rs` | Upstream's `output: String` replaces this branch's `output: usize`. Both stored `output=<W>x<H>` in `launcher.txt`, so saved choices carry over. Upstream's four frame caps are kept; this branch's seven (adding 45/90/120) are dropped, and a saved cap not in the list shows as custom. |
+| `apps/victory/src/run.rs` | Upstream's `apply_asked(base, size, fsr.is_none())` replaces this branch's `apply_output_only`: with FSR on it patches the same output size and pool check, plus the custom-mode, aspect and pool-size sites a non-stock size needs. `apply_output_only` is removed from `resolution.rs`. |
+| `apps/victory/src/fsr_4k.rs` | Upstream's `render_size_for([w, h])` and log line; this branch's tuple version is dropped. |
+| `crates/victory-gpu/src/cores.rs` | Both kept: upstream's hard affinity mask for `VICTORY_LIST_OTHER`, and this branch's `VICTORY_LIST_HIGHEST` (priority 2). |
 
 ## How it was tested
 
