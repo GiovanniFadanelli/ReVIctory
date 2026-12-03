@@ -213,6 +213,11 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
     $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
+    # Copies of title buffers from 256 KiB (not 1 MiB) in the card's memory; it wins over MIN_MB. Release runs
+    # in game, 2026-12-03, standing, 60 fps cap, card 97 % busy, 9800X3D SMT on: in the two pairs with the same
+    # draws 32.23 -> 33.44 and 31.85 -> 33.00 fps, the slowest 10 % 25.8 -> 28.0 and 26.0 -> 28.4; video memory
+    # the same (9.7 GB). 64 KiB and VICTORY_CARD_BUFFERS_MB=3072 gave nothing more.
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
     # The list translators at "above normal" (two A/B runs of 7 min, 2026-12-02, standing, 9800X3D SMT on: their

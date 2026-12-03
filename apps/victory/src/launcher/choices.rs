@@ -35,6 +35,7 @@ const FAST: Set = &[
     ("VICTORY_PORT_DESCRIPTORS", "1"),
     ("VICTORY_PORT_CONSTANTS", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
     ("VICTORY_UP_QUEUE", "1"),
     ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),
@@ -440,7 +441,7 @@ mod tests {
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_JOIN_SEND"], "1");
         assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_MB"], "1");
-        assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_KB"));
+        assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_KB"], "256");
         assert!(!s.contains_key("VICTORY_LEGACY_MUL"));
         assert!(!s.contains_key("VICTORY_TARGET_BARRIERS"));
         assert!(!s.contains_key("VICTORY_JOIN_BARRIERS_MORE"));
