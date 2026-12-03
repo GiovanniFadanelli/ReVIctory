@@ -31,6 +31,9 @@ whole or pick the pieces apart.
 | `9803a85` | luannzin | upstream PR | [#10](https://github.com/ReTerryDavis/ReVIctory/pull/10) |
 | `2ab0495` | SovietBearz0r | upstream PR | [#15](https://github.com/ReTerryDavis/ReVIctory/pull/15) |
 | `693db04` | gianlukin2001-ops (co-author adriaespii) | upstream PR | [#26](https://github.com/ReTerryDavis/ReVIctory/pull/26) |
+| `7d5bfc2` | staticman256 | upstream PR (added after v0.3.0) | [#24](https://github.com/ReTerryDavis/ReVIctory/pull/24) |
+| `e8931a7` | wagney | upstream PR (added after v0.3.0) | [#28](https://github.com/ReTerryDavis/ReVIctory/pull/28) |
+| `c32a0e7` | oscarrc91 | upstream PR (added after v0.3.0) | [#30](https://github.com/ReTerryDavis/ReVIctory/pull/30) |
 | `4c4b75d`, `37e89a2`, `7b6df99`, `328daf8`, `b6a4b79`, `1302a9c`, `1383ce9`, `8c81a59` | Giovanni | this PR (measured on the 9800X3D + RX 9070 XT) | this PR |
 | merge commit onto `631b2ed` | Giovanni | this PR (conflict resolution, see below) | this PR |
 
@@ -242,6 +245,8 @@ are unchanged.
 
 | Switch | Default | Effect |
 |---|---|---|
+| `VICTORY_CULL_FLOOR_MB` | `16` | #24: stores below this many MiB of the title heap dropped in the four batch culling programs (`0`: off) |
+| `VICTORY_REFLECT_HISTORY_MOST` | `0` (off) | #30: limit on packed reflection history brightness (F1 → Lighting) |
 | `VICTORY_REFLECT_OUTDOORS` | `1` | `0`: title light only; `-1`: reflection bound everywhere |
 | `VICTORY_INDOOR_DIAG` | off | Indoor lighting telemetry (diagnosis only, ~20 % cost) |
 | `VICTORY_FFX_DEFER` | on | Defer FidelityFX context destruction until the GPU is done |
@@ -328,6 +333,29 @@ conflicted. Where the two sides clash, `main` wins; this branch keeps only what 
 | `apps/victory/src/run.rs` | Upstream's `apply_asked(base, size, fsr.is_none())` replaces this branch's `apply_output_only`: with FSR on it patches the same output size and pool check, plus the custom-mode, aspect and pool-size sites a non-stock size needs. `apply_output_only` is removed from `resolution.rs`. |
 | `apps/victory/src/fsr_4k.rs` | Upstream's `render_size_for([w, h])` and log line; this branch's tuple version is dropped. |
 | `crates/victory-gpu/src/cores.rs` | Both kept: upstream's hard affinity mask for `VICTORY_LIST_OTHER`, and this branch's `VICTORY_LIST_HIGHEST` (priority 2). |
+
+### Three more upstream PRs on top of v0.3.0
+
+Cherry-picked unchanged with `-x`, authors kept, after the third merge. Each
+applied without conflicts.
+
+- **[#24](https://github.com/ReTerryDavis/ReVIctory/pull/24), two AMD crash
+  fixes** (staticman256, `7d5bfc2`). Found on an RX 9070 XT with FSR 4 and
+  frame generation from one `crashes.log` (36 crashed runs):
+  - stores below 16 MiB of the title heap are dropped in the four batch
+    culling programs, picked by hash (`VICTORY_CULL_FLOOR_MB`, **16 by
+    default**, `0` turns it off). Crashes at `title+0x4e9b54a` and nearby.
+  - A sampler record found in a heap of views gets a null view instead of a
+    sampler (always on). Crashes in `amdxc64.dll`.
+  - The first fix stops the symptom; why those programs store there is not
+    known yet.
+- **[#28](https://github.com/ReTerryDavis/ReVIctory/pull/28)** (wagney,
+  `e8931a7`): the packed shader cache's "ready" line moves from info to
+  debug, which fixes the `translate_host_wave` test. No change in play.
+- **[#30](https://github.com/ReTerryDavis/ReVIctory/pull/30), reflection
+  history limiter** (oscarrc91, `c32a0e7`): `VICTORY_REFLECT_HISTORY_MOST`
+  and an F1 → Lighting slider limit overbright packed reflection history
+  (white or glowing eyes with RT off). **Off by default** (0).
 
 ## How it was tested
 
