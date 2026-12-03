@@ -169,9 +169,11 @@ on, at a balcony save, in 7-minute A/B runs (11 s phases), unless noted.
 - **RDNA4 / 16-thread pacing** (`f8fc7db`):
   - Lists joined in one submission: up to 96, was 48.
   - `VICTORY_JOIN_BORROW` and `VICTORY_JOIN_BARRIERS_MORE` are on by default.
-  - On processors with 16 logical cores or fewer, the thin translators are
-    capped at half the logical cores (at least 6), unless
-    `VICTORY_THIN_THREADS_FORCE=1`. The count is logged.
+  - `f8fc7db` also capped the thin translators on processors with 16 logical
+    cores or fewer (`VICTORY_THIN_THREADS_FORCE=1` skipped the cap). The
+    fork's own merge of upstream `925ac0a` (`53cb9e1`) replaced that with
+    upstream's rule, which this branch keeps: half the logical cores, from 6
+    to 12, or `VICTORY_THIN_THREADS`. The count is logged.
   - The Fast set uses 16 join parts.
 - **Fast set: list translators at above normal priority**
   (`VICTORY_LIST_PRIORITY=1`, `328daf8`), two runs:
@@ -259,7 +261,7 @@ are unchanged.
 | `VICTORY_JOIN_LISTS` | **96** (was 48) | Most lists joined in one submission |
 | `VICTORY_JOIN_BORROW`, `VICTORY_JOIN_BARRIERS_MORE` | **on** (were off) | Join the other queue's parts / more barriers |
 | `VICTORY_LANE_CORE` | **on** (was off); Fast set `0` | The submitting thread's own core |
-| `VICTORY_THIN_THREADS_FORCE` | off | Skip the translator cap on ≤16-thread CPUs |
+| `VICTORY_THIN_THREADS` | half the logical cores, 6 to 12 | Thin list translator threads (upstream's switch; `VICTORY_THIN_THREADS_FORCE` from `f8fc7db` is gone) |
 | `VICTORY_LIST_PRIORITY` | Fast set `1` | List translators above normal (`2`: highest) |
 | `VICTORY_LIST_HIGHEST` | — | A/B switch for `VICTORY_LIST_PRIORITY=2` |
 | `VICTORY_CARD_BUFFERS_MIN_KB` | Fast set `256` | Title buffer copies in card memory from 256 KiB |

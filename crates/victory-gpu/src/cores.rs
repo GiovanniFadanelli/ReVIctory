@@ -398,7 +398,7 @@ fn list_priority() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_PRIORITY"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_PRIORITY").is_none_or(|v| v != "0"))
 }
 
 /// Whether the list translators run at "highest" (`VICTORY_LIST_PRIORITY=2`,
@@ -426,7 +426,7 @@ fn list_other() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_OTHER"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_OTHER").is_none_or(|v| v != "0"))
 }
 
 /// The processor sets a list translator is told (none: any).
