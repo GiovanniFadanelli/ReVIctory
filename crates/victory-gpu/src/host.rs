@@ -13955,3 +13955,23 @@ pub(crate) fn title_queue_kind(kind: u32) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = kind;
 }
+
+/// Whether the line is to say what the other title queues held when a
+/// submission goes ([`title_queue_peer`]): with the card's stamps only.
+#[inline]
+pub(crate) fn title_queue_peers_wanted() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return spans::wanted();
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// What the other title queues held when the submission this thread makes
+/// next went (`crate::queue::behind`'s `PEER_*`).
+#[inline]
+pub(crate) fn title_queue_peer(peer: u8) {
+    #[cfg(feature = "diagnostics")]
+    spans::title_queue_peer(peer);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = peer;
+}
