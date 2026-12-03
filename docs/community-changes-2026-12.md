@@ -1,11 +1,12 @@
 # Community changes merged onto v0.2.0 (December 2026)
 
 This page documents **every change** this branch adds on top of
-ReTerryDavis/ReVIctory `main` (`631b2ed`, v0.2.0 + the follow-ups). It started
-as a local play build on top of `925ac0a` (the `main` of 2026-11-30). That
-build was played on a Ryzen 7 9800X3D + RX 9070 XT + 32 GB PC through
-2026-12-01 → 2026-12-03, then merged onto the current `main` for this pull
-request.
+ReTerryDavis/ReVIctory `main` (`ea1c570`, v0.2.0 + the follow-ups of
+2026-12-03). It started as a local play build on top of `925ac0a` (the `main`
+of 2026-11-30). That build was played on a Ryzen 7 9800X3D + RX 9070 XT +
+32 GB PC through 2026-12-01 → 2026-12-03, then merged onto `main` (`631b2ed`)
+for this pull request, and brought up to `ea1c570` the same day
+([second merge](#second-merge-main-ea1c570)).
 
 Every commit keeps its original author. Where a change already has its own
 pull request upstream, that PR is named, so maintainers can take this branch
@@ -290,6 +291,25 @@ its own, except the two defaults named above. `VICTORY_WINDOWS_BAR_PERCENT`
 follows upstream's 90. `VICTORY_LIST_LAZY=1` is now always the case, as
 upstream made it.
 
+### Second merge: main `ea1c570`
+
+`main` gained six commits by zeex64 on 2026-12-03 after the first merge
+(`f6c1302`, `4709d1d`, `e69bd17`, `1ee967b`, `b90eeea`, `ea1c570`): hot-path
+work, 85+ always-on `VICTORY_*` switches removed, the `victory-dxil` and
+`victory-recomp` crates split out, barrier / write-watch / dual-CCD work,
+`card_pool` suballocation, and a triple-buffered `ALLOW_TEARING` swap chain
+with the Windows 11 EcoQoS opt-out. Merge `9147036`:
+
+| File | Resolution |
+|---|---|
+| `crates/victory-gpu/src/host.rs` | `e69bd17` moved the `frame detail:` stats block to `host/present.rs`. This branch's only change in it, the world-stage figures on the `heap_buf` line, moved with it. |
+| `crates/victory-gpu/src/host.rs` | The `title_queue_peers_wanted` / `title_queue_peer` helpers stay, next to upstream's `mod host_tests`. |
+
+None of the switches this page lists were among those `4709d1d` removed. The
+four it removed that used to be off by default (`VICTORY_SHOW_AFTER`,
+`VICTORY_INDIRECT_WINDOW`, `VICTORY_CARD_REHASH_RUNS`, `VICTORY_JOIN_COPIES`)
+were the ones the launcher already turned on, so behaviour is unchanged.
+
 ## How it was tested
 
 **Unit tests and build** (on the merged tree):
@@ -345,6 +365,28 @@ enabled for the run only):
 - This run checked stability and pacing only. The image was not compared
   frame by frame.
 
+**After the second merge** (`ea1c570`):
+
+- `cargo build --locked --release -p victory` builds. `cargo test --locked
+  --no-fail-fast -p victory-gpu -p victory-hle -p victory -p victory-recomp
+  -p victory-dxil`: everything passes except `translate_host_wave` and
+  `warm_bad` above, which fail the same way on clean `ea1c570`. The
+  `descriptor::host` failure is fixed upstream.
+- In game, three unattended 7-minute runs on the player's save, same PC and
+  settings:
+
+  | Run | Mean fps | Worst 5 s | 5 % low | Errors |
+  |---|---|---|---|---|
+  | before the second merge | 29.79 | 24.6 | 28.5 | 0 |
+  | after it | 29.72 | 24.6 | 27.9 | 0 |
+  | after it, `VICTORY_VRAM_TARGET_PERCENT=85`, `VICTORY_TEXTURE_ROOM_PERCENT=93` | 29.71 | **26.9** | 27.6 | 0 |
+
+  At the 30 fps cap the six upstream commits made no measurable difference.
+  The third row is about the player's own settings: see the memory note in
+  [Known limits](#known-limits).
+- The new swap chain presented with `buffers=3 allow_tearing=true` at 4K,
+  through FSR frame generation, with no errors.
+
 ## Known limits
 
 - Giovanni's CPU measurements are from one PC (a 9800X3D with SMT on).
@@ -357,3 +399,10 @@ enabled for the run only):
   it, `VICTORY_VIEW_EVICT=0` rules it out.
 - The NVIDIA path (v0.2.0, WIP) was not tested with these changes; the test
   PC has an AMD card.
+- Memory lines set low on purpose (`VICTORY_VRAM_TARGET_PERCENT=70`,
+  `VICTORY_TEXTURE_ROOM_PERCENT=78`, used in an earlier memory study) make
+  textures vanish and come back at 4K. The card sits at 77-80 % of its budget
+  as soon as the world loads, so new textures wait ("the card has no room for
+  more; they wait") and about 120,000 textures were evicted in 7 minutes. The
+  defaults (85 and 93) stopped it. Leave both unset unless you are measuring
+  memory.
