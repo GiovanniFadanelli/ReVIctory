@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_gpu::object::Object;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
@@ -244,9 +244,15 @@ static DLSS: OnceLock<DlssProvider> = OnceLock::new();
 static DLSS_CONTEXTS: Mutex<BTreeMap<usize, Arc<DlssContext>>> = Mutex::new(BTreeMap::new());
 static NEXT_DLSS_HANDLE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0xD155_0001);
+struct ContextState {
+    live: bool,
+    pending: bool,
+}
+
 struct Context {
     // Serializes recording and destruction for this particular temporal history.
-    live: Mutex<bool>,
+    state: Mutex<ContextState>,
+    ready: Condvar,
     first_dispatch: std::sync::Once,
     // The FFX API requires pointers in the creation descriptor to remain
     // live through destroy, including our replacement backend.
@@ -254,6 +260,50 @@ struct Context {
     /// The upscaler of the other version the menu chose while playing, in
     /// place of the one the title's context is.
     other: Mutex<Option<Other>>,
+}
+
+impl Context {
+    fn idle(&self) -> MutexGuard<'_, ContextState> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready.wait_while(state, |s| s.pending).unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct DeferredDispatch {
+    ctx: Arc<Context>,
+    dispatch: DispatchUpscale,
+    other_target: Option<(usize, String)>,
+    changed: bool,
+    _resources: [Option<victory_gpu::external::ResourceRef>; 7],
+}
+
+// SAFETY: the queued descriptor has no extension chain or title list pointer;
+// all non-null resource pointers hold owned references in `_resources`, and
+// `other_target` is accessed only while `state.pending` serializes this context.
+unsafe impl Send for DeferredDispatch {}
+
+impl DeferredDispatch {
+    fn run(mut self, list: &victory_gpu::external::Recording<'_>, host: &Host, handle: usize, output_size: [u32; 2]) {
+        let mut target_ptr = self.other_target.as_ref().map_or(handle, |&(h, _)| h) as *mut c_void;
+        let code = record_dispatch(list, host, &mut target_ptr, &self.ctx, &mut self.dispatch, output_size);
+        if code != OK {
+            tracing::error!(code, "FidelityFX deferred dispatch failed");
+        } else if self.changed {
+            let name = self.other_target.as_ref().map_or(host.provider_name.as_str(), |(_, n)| n.as_str());
+            victory_gpu::overlay::set_upscaler(format!(
+                "AMD FSR {name} (PC FidelityFX) · {}×{} → {}×{}",
+                self.dispatch.render_size[0], self.dispatch.render_size[1], output_size[0], output_size[1]
+            ));
+        }
+    }
+}
+
+impl Drop for DeferredDispatch {
+    fn drop(&mut self) {
+        let mut state = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = false;
+        self.ctx.ready.notify_all();
+    }
 }
 
 /// An upscaler made for a version chosen while playing. Made of descriptions
@@ -875,7 +925,8 @@ extern "C" fn ffxCreateContext(
     CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
         unsafe { *context } as usize,
         Arc::new(Context {
-            live: Mutex::new(true),
+            state: Mutex::new(ContextState { live: true, pending: false }),
+            ready: Condvar::new(),
             first_dispatch: std::sync::Once::new(),
             creation: CreateChain {
                 description: upscale,
@@ -886,6 +937,15 @@ extern "C" fn ffxCreateContext(
         }),
     );
     OK
+}
+
+fn find_context(handle: usize) -> Option<Arc<Context>> {
+    CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned()
+}
+
+fn context_state(context: *mut *mut c_void) -> Option<Arc<Context>> {
+    // SAFETY: context calls receive either null or the SDK context slot.
+    find_context(unsafe { context.as_ref() }.copied()? as usize)
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
@@ -917,17 +977,12 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     };
     if context.is_null() {
         return PARAMETER;
-    }
+    };
     // SAFETY: the title passes its context. Capture its value before destroy clears it.
     let handle = unsafe { *context } as usize;
-    let ctx = CONTEXTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&handle)
-        .cloned();
-    let Some(ctx) = ctx else { return PARAMETER };
-    let mut live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
-    if !*live {
+    let Some(ctx) = find_context(handle) else { return PARAMETER };
+    let mut state = ctx.idle();
+    if !state.live {
         return PARAMETER;
     }
     // The guest releases a context after submitting its frames. The host
@@ -935,7 +990,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     victory_gpu::external::finish_submitted();
     let code = victory_gpu::external::measured_card("FidelityFX upscaler contexts", || unsafe { (host.destroy)(context, memory) });
     if code == OK {
-        *live = false;
+        state.live = false;
         *ctx.other.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
         // A concurrent Create may already have reused the released SDK address.
@@ -953,6 +1008,11 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if DLSS.get().is_some() && HOST.get().is_none() {
         return OK;
+    }
+    let ctx = context_state(context);
+    let state = ctx.as_deref().map(Context::idle);
+    if state.as_ref().is_some_and(|s| !s.live) {
+        return PARAMETER;
     }
     // SAFETY: the title passes its context and descriptions.
     HOST.get()
@@ -1057,6 +1117,11 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if desc.is_null() {
         return PARAMETER;
     }
+    let ctx = context_state(context);
+    let state = ctx.as_deref().map(Context::idle);
+    if state.as_ref().is_some_and(|s| !s.live) {
+        return PARAMETER;
+    }
     // SAFETY: the title passes a description.
     let kind = unsafe { (*desc).kind };
     // Substitute the native device; the SDK returns values through the
@@ -1123,20 +1188,15 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: the title passes the same opaque context slot as for creation.
     let handle = unsafe { *context } as usize;
-    let ctx = CONTEXTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&handle)
-        .cloned();
-    let Some(ctx) = ctx else {
+    let Some(ctx) = find_context(handle) else {
         once!(
             warn,
             "FidelityFX dispatch referenced an unregistered context"
         );
         return PARAMETER;
     };
-    let live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
-    if !*live {
+    let mut state = ctx.idle();
+    if !state.live {
         return PARAMETER;
     }
     let create = &ctx.creation.description;
@@ -1157,6 +1217,28 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         dispatch.settings[4] |= 1;
     }
     let list = dispatch.list.cast::<Object>().cast_const();
+    static DEFER_ON: OnceLock<bool> = OnceLock::new();
+    let defer_on = *DEFER_ON.get_or_init(|| std::env::var_os("VICTORY_FFX_DEFER").is_none_or(|v| v != "0"));
+    if defer_on && dispatch.header.next.is_null() && victory_gpu::external::can_defer(list) {
+        dispatch.list = null_mut();
+        let resources = dispatch.resources.map(|r| {
+            // SAFETY: non-null entries are title D3D12 resource objects.
+            (!r.resource.is_null()).then(|| unsafe {
+                victory_gpu::external::ResourceRef::new(r.resource.cast::<Object>().cast_const())
+            })
+        });
+        let other_target = other.map(|(h, n)| (h as usize, n));
+        let work = DeferredDispatch {
+            ctx: ctx.clone(),
+            dispatch,
+            other_target,
+            changed,
+            _resources: resources,
+        };
+        state.pending = true;
+        victory_gpu::external::defer(list, move |list| work.run(list, host, handle, output_size));
+        return OK;
+    }
     victory_gpu::external::record(list, |list| {
         let code = match other.as_mut() {
             Some((handle, _)) => record_dispatch(list, host, handle, &ctx, &mut dispatch, output_size),

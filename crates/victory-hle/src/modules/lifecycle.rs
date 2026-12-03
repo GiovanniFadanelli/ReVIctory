@@ -279,6 +279,109 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    // `VICTORY_FULLSCREEN=1`: the title's top-level window starts borderless
+    // over its whole monitor (Alt+Enter / F11 switches back and forth).
+    // SAFETY: a window handle this thread just created.
+    let top_level = unsafe { wm::GetParent(hwnd) }.is_null();
+    if top_level && std::env::var_os("VICTORY_FULLSCREEN").is_some_and(|v| v == "1") {
+        toggle_borderless(hwnd);
+    } else if top_level && victory_gpu::borderless() {
+        // Seed a centered windowed fallback rect so Alt+Enter can also step
+        // out of startup `VICTORY_BORDERLESS=1` into a normal framed window.
+        seed_windowed_for_borderless(hwnd);
+    }
+}
+
+const VK_RETURN_KEY: usize = 0x0D;
+const VK_F11_KEY: usize = 0x7A;
+
+struct Windowed {
+    hwnd: usize,
+    style: isize,
+    ex_style: isize,
+    rect: RECT,
+}
+
+static WINDOWED: Mutex<Vec<Windowed>> = Mutex::new(Vec::new());
+
+fn seed_windowed_for_borderless(hwnd: HWND) {
+    let mut area = RECT::default();
+    // SAFETY: plain work-area query.
+    let known = unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    if known == 0 {
+        return;
+    }
+    let aw = (area.right - area.left).max(640);
+    let ah = (area.bottom - area.top).max(360);
+    let (w, h) = ((aw * 5 / 6).max(1280).min(aw), (ah * 5 / 6).max(720).min(ah));
+    let left = area.left + (aw - w) / 2;
+    let top = area.top + (ah - h) / 2;
+    let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    if !saved.iter().any(|e| e.hwnd == hwnd as usize) {
+        saved.push(Windowed {
+            hwnd: hwnd as usize,
+            style: (wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE) as isize,
+            ex_style: wm::WS_EX_WINDOWEDGE as isize,
+            rect: RECT { left, top, right: left + w, bottom: top + h },
+        });
+    }
+}
+
+/// Switches `hwnd` between its own window and a borderless one covering its
+/// whole monitor (the swap chain stretches to the window cleanly).
+fn toggle_borderless(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain calls on a live window of this process, with sized structs.
+    unsafe {
+        if let Some(at) = saved.iter().position(|w| w.hwnd == hwnd as usize) {
+            let back = saved.swap_remove(at);
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, back.style);
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, back.ex_style);
+            let r = back.rect;
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                wm::SWP_NOZORDER | wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+            );
+            tracing::info!("title window switched to windowed mode (Alt+Enter / F11)");
+            return;
+        }
+        let mut rect = RECT::default();
+        wm::GetWindowRect(hwnd, &mut rect);
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+        let ex_style = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            tracing::warn!("no monitor found for the title window: fullscreen toggle ignored");
+            return;
+        }
+        saved.push(Windowed { hwnd: hwnd as usize, style, ex_style, rect });
+        let frame = (wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_MINIMIZEBOX | wm::WS_MAXIMIZEBOX | wm::WS_SYSMENU) as isize;
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, (style & !frame) | wm::WS_POPUP as isize);
+        let edges = (wm::WS_EX_DLGMODALFRAME | wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE) as isize;
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, ex_style & !edges);
+        let m = info.rcMonitor;
+        wm::SetWindowPos(
+            hwnd,
+            wm::HWND_TOP,
+            m.left,
+            m.top,
+            m.right - m.left,
+            m.bottom - m.top,
+            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+        );
+        tracing::info!(
+            width = m.right - m.left,
+            height = m.bottom - m.top,
+            "title window switched to borderless fullscreen (Alt+Enter / F11)"
+        );
+    }
 }
 
 extern "system" fn window_proc(
@@ -297,6 +400,25 @@ extern "system" fn window_proc(
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
         end_title("window closed", Box::new(|| {}));
+        return 0;
+    }
+    // Alt+Enter (or F11 in release builds where F11 is not the frame recorder):
+    // toggle between windowed and borderless fullscreen.
+    let alt_enter_down = message == wm::WM_SYSKEYDOWN && wparam == VK_RETURN_KEY && (lparam & (1 << 29)) != 0;
+    let f11_down = cfg!(not(feature = "diagnostics"))
+        && (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN)
+        && wparam == VK_F11_KEY;
+    if alt_enter_down || f11_down {
+        if lparam & (1 << 30) == 0 {
+            toggle_borderless(hwnd);
+        }
+        return 0;
+    }
+    let alt_enter_up = message == wm::WM_SYSKEYUP && wparam == VK_RETURN_KEY && (lparam & (1 << 29)) != 0;
+    let f11_up = cfg!(not(feature = "diagnostics"))
+        && (message == wm::WM_KEYUP || message == wm::WM_SYSKEYUP)
+        && wparam == VK_F11_KEY;
+    if alt_enter_up || f11_up {
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu

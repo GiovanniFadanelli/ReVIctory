@@ -145,6 +145,7 @@ param(
     [switch]$FrameGen,
     [switch]$DlssFrameGen,
     [ValidateSet('2', '3', '4')][string]$DlssFgMult = '2',
+    [string]$Output = '',
     [switch]$Borderless,
     [switch]$SkipIntro,
     [ValidateSet('series-x', 'series-s')][string]$Console,
@@ -226,7 +227,7 @@ if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
 } else {
-    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '16'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($PcQuality) {
@@ -248,6 +249,7 @@ if ($Dlss) {
     $settings.VICTORY_DLSS = '0'
 }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant(); $settings.VICTORY_FSR_VERSION = $FsrVersion }
+if ($Output) { $settings.VICTORY_OUTPUT = $Output }
 if ($DlssFrameGen) {
     $settings.VICTORY_DLSS_FRAMEGEN = '1'
     $settings.VICTORY_FSR_FRAMEGEN = '0'
@@ -265,8 +267,21 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
     $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
+    # Copies of title buffers from 256 KiB (not 1 MiB) in the card's memory; it wins over MIN_MB. Release runs
+    # in game, 2026-12-03, standing, 60 fps cap, card 97 % busy, 9800X3D SMT on: in the two pairs with the same
+    # draws 32.23 -> 33.44 and 31.85 -> 33.00 fps, the slowest 10 % 25.8 -> 28.0 and 26.0 -> 28.4; video memory
+    # the same (9.7 GB). 64 KiB and VICTORY_CARD_BUFFERS_MB=3072 gave nothing more.
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
+    # The list translators at "above normal" (two A/B runs of 7 min, 2026-12-02, standing, 9800X3D SMT on: their
+    # time 264/245 -> 185/190 thread-ms a frame, submitted lists late 549/138 -> 60/29 ms a frame, the longest
+    # list 32/27 -> 23/22 ms; frame time the same at the 30 fps cap, p90 no worse).
+    $settings.VICTORY_LIST_PRIORITY = '1'
+    # With them so, the submitting thread no longer gets a core of its own (two A/B runs, 2026-12-02, standing:
+    # with the core p90 +4.2 / +2.7 ms, mean +1.8 / +1.2 ms, the card idle 3.6 / 2.4 against 2.8 / 1.5 ms a frame).
+    # Not yet measured while driving, where the core was first given: -More @{VICTORY_LANE_CORE='1'} gives it back.
+    $settings.VICTORY_LANE_CORE = '0'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
     $settings.VICTORY_PIPELINE_WAIT_MS = '50'; $settings.VICTORY_PIPELINE_BOOK = '1'
     $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'

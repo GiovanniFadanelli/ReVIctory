@@ -150,7 +150,25 @@ pub(super) trait Work: Send {
     fn stands(&self) -> usize {
         STOOD_OTHER
     }
+    /// Whether [`Work::peers`] is wanted (diagnostics: the card's stamps).
+    fn peers_wanted() -> bool {
+        false
+    }
+    /// Told just before [`Work::go`] of a submission: what the line held of
+    /// the other queues at that moment, one of the `PEER_*` numbers (the
+    /// best of them). How much of the title's compute work a second host
+    /// queue could run beside its drawing work.
+    fn peers(_peer: u8) {}
 }
+
+/// No other queue had a submission in the line, or each stood at a wait
+/// not yet met.
+pub(super) const PEER_NONE: u8 = 0;
+/// Another queue's first entry was lists still being translated.
+pub(super) const PEER_TRANSLATING: u8 = 1;
+/// Another queue's first entry was free to go now (a submission, or a wait
+/// already met).
+pub(super) const PEER_FREE: u8 = 2;
 
 /// Since the last frame-rate line: microseconds our thread stood with
 /// nothing to do, by what the queues' first entries stood at, the lowest
@@ -377,6 +395,38 @@ impl<W: Work> Lane<W> {
     /// Does what is free to run of the entries before number `limit`.
     pub(super) fn look(&self, limit: u64) {
         while self.step(limit) {}
+    }
+
+    /// What the other queues' first entries before `limit` are, the best of
+    /// them ([`Work::peers`]): a submission or a met wait is free to go,
+    /// lists being translated will be soon, an unmet wait stands. A frame's
+    /// work stays before its present, so nothing behind a present counts.
+    fn peer(state: &State<W>, queue: usize, limit: u64) -> u8 {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut best = PEER_NONE;
+        for e in &state.items {
+            if e.number >= limit || e.what.shows() {
+                break;
+            }
+            if e.queue == queue || seen.contains(&e.queue) {
+                continue;
+            }
+            if e.what.ask().is_none() && !e.what.runs() {
+                // A signal: it goes at once, what is behind it counts.
+                continue;
+            }
+            seen.push(e.queue);
+            let met = e.what.ask().is_none_or(|ask| W::met(&ask));
+            let now = if met && (e.what.runs() || e.what.ask().is_some()) {
+                PEER_FREE
+            } else if e.what.folded() {
+                PEER_TRANSLATING
+            } else {
+                PEER_NONE
+            };
+            best = best.max(now);
+        }
+        best
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -647,6 +697,9 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
+            if W::peers_wanted() {
+                W::peers(Self::peer(&self.lock(), entry.queue, limit));
+            }
         }
         entry.what.go(forced);
         {
@@ -767,6 +820,14 @@ impl Work for Job {
 
     fn prep_wait_passed(queue: usize) {
         crate::host::prep::raise_queue_floor(queue);
+    }
+
+    fn peers_wanted() -> bool {
+        crate::host::title_queue_peers_wanted()
+    }
+
+    fn peers(peer: u8) {
+        crate::host::title_queue_peer(peer);
     }
 
     fn stands(&self) -> usize {
@@ -1126,9 +1187,9 @@ fn borrow_on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_JOIN_BORROW").is_some_and(|v| v == "1");
+        let on = std::env::var_os("VICTORY_JOIN_BORROW").is_none_or(|v| v != "0");
         if on {
-            tracing::info!("a wait for a memory value takes in the other queue's parts already in the line that write it (VICTORY_JOIN_BORROW=1)");
+            tracing::info!("a wait for a memory value takes in the other queue's parts already in the line that write it (VICTORY_JOIN_BORROW)");
         }
         on
     })

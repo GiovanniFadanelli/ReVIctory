@@ -695,6 +695,34 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// Has the decoding thread run before the frame's work (`VICTORY_XMA_PRIORITY`,
+/// on; `0`: a normal thread, as before): the system's "Pro Audio" class and
+/// time-critical priority. Its work is short (a few blocks every 2 ms), but at
+/// normal priority it waited behind the frame's threads on all 16 of the
+/// 7800X3D's and behind pages coming back from the page file: the rings ran
+/// dry and the sound broke up now and then (2026-12-01).
+fn raise_decoder_priority() {
+    if std::env::var_os("VICTORY_XMA_PRIORITY").is_some_and(|v| v == "0") {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+        let mut index = 0u32;
+        // SAFETY: a NUL-terminated task name and the calling thread.
+        let (mmcss, raised) = unsafe {
+            (
+                !AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index).is_null(),
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0,
+            )
+        };
+        tracing::info!(mmcss, raised, "XMA decoder thread priority (VICTORY_XMA_PRIORITY=0: normal)");
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -704,6 +732,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    raise_decoder_priority();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.

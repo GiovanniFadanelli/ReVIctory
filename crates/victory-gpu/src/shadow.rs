@@ -643,17 +643,6 @@ fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool, bool)> {
     Some((buffer, false, false))
 }
 
-/// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
-/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
-/// only writes them, as no shader is declared to write a window; if one were,
-/// its snapshot and compare would read through the bus, right but slow. In a
-/// captured frame the lists take 26 ms of the card instead of 29, the frame 32
-/// instead of 36; filling them costs the CPU what it did.
-///
-/// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
 /// Caps ReBAR mapped-window budget by dedicated VRAM under NVIDIA compatibility
 /// mode so 8–12 GiB GeForce cards do not push WDDM VidMM over budget.
 fn capped_mapped_most(asked_mb: u64, vram_mb: u64, nvidia_mode: bool) -> u64 {
@@ -671,12 +660,49 @@ fn capped_mapped_most(asked_mb: u64, vram_mb: u64, nvidia_mode: bool) -> u64 {
     mb << 20
 }
 
+/// The most bytes of windows outside buffers that lie in the card's memory
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
+/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
+/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
+/// only writes them, as no shader is declared to write a window; if one were,
+/// its snapshot and compare would read through the bus, right but slow. In a
+/// captured frame the lists take 26 ms of the card instead of 29, the frame 32
+/// instead of 36; filling them costs the CPU what it did.
+///
+/// Windows go there while a fifth of the card's budget is free, as with
+/// [`window_room_for`], which this comes before; or up to another share of
+/// it ([`window_mapped_share`]).
 fn window_mapped_most() -> u64 {
     static ASKED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let asked_mb = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
     });
     capped_mapped_most(asked_mb, crate::host::dedicated_vram_mb(), victory_shader::emit::nvidia_mode())
+}
+
+/// Up to what share of the card's budget, in percent, windows are made in
+/// card memory the CPU maps (`VICTORY_WINDOWS_BAR_PERCENT`, 90: upstream's
+/// line since v0.2.0; the measurements below were taken at 80).
+///
+/// What decides where a window's bytes are is the PC's memory against the
+/// card's. A window in the PC's memory is a second copy of title memory
+/// there; in the card's it is none (the CPU writes it through the bus). A
+/// texture's copy on the card is a copy of title memory that stays in the PC's
+/// memory either way, so letting one go costs no memory of the PC's: it is
+/// made again from title memory when a slot shows it. At 80 % of the budget,
+/// with the textures the residency policy keeps up to 85-93 %, almost no window
+/// went to the card while playing (11.4-12.7 GB of 13.6 in use; 3.6-4.4 GB of
+/// windows in the PC's memory of 32 GB, which paged). Above the policy's line
+/// (85 %) the windows in card memory make it let go of textures instead.
+fn window_mapped_share() -> u64 {
+    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_BAR_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|p| (10..=95).contains(p))
+            .unwrap_or(90)
+    })
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
@@ -896,7 +922,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 9
+        && used + size > budget / 100 * window_mapped_share()
     {
         return None;
     }

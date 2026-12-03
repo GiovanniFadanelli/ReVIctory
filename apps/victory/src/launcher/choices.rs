@@ -26,7 +26,7 @@ const BASE: Set = &[
     ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
 ];
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
-const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
+const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "16"), ("VICTORY_UPLOAD_AHEAD", "1")];
 const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
@@ -41,10 +41,13 @@ const FAST: Set = &[
     ("VICTORY_PORT_DESCRIPTORS", "1"),
     ("VICTORY_PORT_CONSTANTS", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
     ("VICTORY_UP_QUEUE", "1"),
     ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),
     ("VICTORY_THIN_THREADS", "12"),
+    ("VICTORY_LIST_PRIORITY", "1"),
+    ("VICTORY_LANE_CORE", "0"),
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_GPU_ONLY", "1"),
     ("VICTORY_ASYNC_ALIAS", "1"),
@@ -150,6 +153,8 @@ pub(super) struct Choices {
     pub framegen_3: bool,
     /// NVIDIA DLSS Frame Generation multiplier: `0` = AMD FSR FG, `2`/`3`/`4` = DLSS FG 2x/3x/4x.
     pub dlss_fg: u8,
+    /// An index of [`OUTPUTS`] (`0`: default 3840x2160).
+    pub output: usize,
     /// Milliseconds, as `VICTORY_FRAME_INTERVAL_MS` takes them.
     pub cap: String,
     pub series_s: bool,
@@ -184,8 +189,22 @@ pub(super) const PROFILES: [(&str, &str); 4] = [
     ("balanced", "Balanced (1270p to 4K)"),
     ("performance", "Performance (1080p to 4K)"),
 ];
-pub(super) const CAPS: [(&str, &str); 4] =
-    [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
+pub(super) const OUTPUTS: [(&str, &str, u32, &str); 5] = [
+    ("3840x2160", "3840x2160 (4K)", 2160, "4K"),
+    ("2560x1440", "2560x1440 (2K)", 1440, "2K"),
+    ("1920x1080", "1920x1080 (1080p)", 1080, "1080p"),
+    ("1664x936", "1664x936 (936p)", 936, "936p"),
+    ("1280x720", "1280x720 (720p)", 720, "720p"),
+];
+pub(super) const CAPS: [(&str, &str); 7] = [
+    ("33.333", "30 fps"),
+    ("25.000", "40 fps"),
+    ("22.222", "45 fps"),
+    ("16.667", "60 fps"),
+    ("11.111", "90 fps"),
+    ("8.333", "120 fps"),
+    ("0.000", "Uncapped"),
+];
 pub(super) const INPLACE_MODES: [&str; 3] = ["Off", "Windows (1)", "Windows + Buffers (2)"];
 /// Saved keys and display labels for the CPU-scaled worker thread stepper.
 pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
@@ -228,6 +247,7 @@ impl Default for Choices {
             framegen: false,
             framegen_3: false,
             dlss_fg: 0,
+            output: 0,
             cap: CAPS[0].0.into(),
             series_s: false,
             borderless: false,
@@ -317,6 +337,9 @@ impl Choices {
         c.exe = own.get("exe").cloned().unwrap_or_default();
         c.extra = own.get("extra").cloned().unwrap_or_default();
         c.dlss = on("dlss", c.dlss);
+        if let Some(out_spec) = own.get("output") {
+            c.output = OUTPUTS.iter().position(|(k, ..)| k == out_spec).unwrap_or(0);
+        }
         c.framegen_3 = on("framegen_3", c.framegen_3);
         if let Some(v) = own.get("dlss_fg").and_then(|v| v.parse::<u8>().ok()) {
             c.dlss_fg = match v {
@@ -371,6 +394,7 @@ impl Choices {
         let all = [
             ("exe", self.exe.as_str()),
             ("dlss", bit(self.dlss)),
+            ("output", OUTPUTS.get(self.output).map_or(OUTPUTS[0].0, |o| o.0)),
             ("framegen_3", bit(self.framegen_3)),
             ("dlss_fg", dlss_fg.as_str()),
             ("series_s", bit(self.series_s)),
@@ -480,6 +504,9 @@ impl Choices {
         if self.framegen_3 {
             set("VICTORY_FRAMEGEN_VERSION", "3");
         }
+        if let Some(&(spec, ..)) = OUTPUTS.get(self.output).filter(|_| self.output != 0 && !self.series_s) {
+            set("VICTORY_OUTPUT", spec);
+        }
         if !self.adapter.trim().is_empty() {
             set("VICTORY_D3D12_ADAPTER", self.adapter.trim());
         }
@@ -545,6 +572,7 @@ mod tests {
             framegen: true,
             framegen_3: true,
             dlss_fg: 3,
+            output: 1,
             cap: "16.667".into(),
             series_s: true,
             borderless: true,
@@ -626,7 +654,7 @@ mod tests {
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_JOIN_SEND"], "1");
         assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_MB"], "1");
-        assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_KB"));
+        assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_KB"], "256");
         assert!(!s.contains_key("VICTORY_LEGACY_MUL"));
         assert!(!s.contains_key("VICTORY_TARGET_BARRIERS"));
         assert!(!s.contains_key("VICTORY_JOIN_BARRIERS_MORE"));
@@ -660,6 +688,11 @@ mod tests {
         assert!(!stock_q.contains_key("VICTORY_LOD_SCALE"));
         let opt_rt = Choices { ray_tracing: true, ..Choices::default() }.settings(false);
         assert!(!opt_rt.contains_key("VICTORY_RT_PRESET"));
+        // Non-4K output sets VICTORY_OUTPUT alongside PC FSR + FrameGen.
+        let qhd = Choices { fsr: 1, framegen: true, output: 1, ..Choices::default() }.settings(false);
+        assert_eq!(qhd["VICTORY_FSR_4K"], "quality");
+        assert_eq!(qhd["VICTORY_OUTPUT"], "2560x1440");
+        assert!(!s.contains_key("VICTORY_OUTPUT"));
         // In-place memory & CPU-scaled worker thread profiles.
         assert!(!s.contains_key("VICTORY_INPLACE"));
         let ip = Choices { inplace: 1, threads: 4, ..Choices::default() }.settings(false);

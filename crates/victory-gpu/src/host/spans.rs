@@ -46,8 +46,12 @@ struct Sums {
     last: u64,
     /// Ticks worked on submissions of the title's drawing queue, of parts of
     /// several queues joined, of its compute queue and of its copy queue (by
-    /// the queue's list type: 0, 1 for joined, 2, 3).
-    by_kind: [u64; 4],
+    /// the queue's list type: 0, 1 for joined, 2, 3). Then, of the compute
+    /// queue's, those sent while the drawing queue had work free to go (4)
+    /// or lists being translated (5); and of the drawing queue's, those
+    /// sent while the compute queue had work free to go (6): what a second
+    /// host queue could run side by side (`crate::queue::behind`'s peers).
+    by_kind: [u64; 7],
 }
 
 impl Sums {
@@ -83,6 +87,31 @@ thread_local! {
     /// (`crate::queue::behind`): 0 drawing, 1 parts of several joined, 2
     /// compute, 3 copy.
     static TITLE_KIND: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// What the other title queues held when that submission went
+    /// (`crate::queue::behind`'s `PEER_*`).
+    static TITLE_PEER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the stamps are taken (`VICTORY_CARD_SPANS=1`).
+pub(crate) fn wanted() -> bool {
+    on()
+}
+
+/// The submission this thread makes next went while the other title queues
+/// held `peer` ([`TITLE_PEER`]).
+pub(crate) fn title_queue_peer(peer: u8) {
+    TITLE_PEER.set(peer);
+}
+
+/// The kind a submission's stamps are counted under: its title queue's, or
+/// 4-6 by what the other queue held (see [`Sums::by_kind`]).
+fn stamp_kind(kind: u32, peer: u8) -> u8 {
+    match (kind, peer) {
+        (2, 2) => 4,
+        (2, 1) => 5,
+        (0, 2) => 6,
+        (k, _) => k.min(3) as u8,
+    }
 }
 
 /// The submission this thread makes next is of a title queue of `kind`
@@ -124,8 +153,8 @@ impl Host {
             read
         };
         let took = spans.sums.add(start, end);
-        spans.sums.by_kind[usize::from(spans.kinds[i]).min(3)] += took;
-        spans.kinds[i] = TITLE_KIND.get().min(3) as u8;
+        spans.sums.by_kind[usize::from(spans.kinds[i]).min(6)] += took;
+        spans.kinds[i] = stamp_kind(TITLE_KIND.get(), TITLE_PEER.get());
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -231,21 +260,38 @@ pub(super) fn line(frames: f64) {
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
     tracing::info!(
         "the card's own stamps per frame: {:.1} submissions, working {:.1} ms (of the title's drawing queue {:.1}, \
-         its compute queue {:.1}, its copy queue {:.1}, parts of several joined {:.1}), idle between them {:.1} ms, the longest {:.1} ms",
+         its compute queue {:.1}, its copy queue {:.1}, parts of several joined {:.1}), idle between them {:.1} ms, the longest {:.1} ms; \
+         side by side: compute with drawing work free {:.2} ms, with drawing lists being translated {:.2} ms, \
+         drawing with compute work free {:.2} ms",
         s.count as f64 / frames,
         ms(s.busy),
-        ms(s.by_kind[0]),
-        ms(s.by_kind[2]),
+        ms(s.by_kind[0] + s.by_kind[6]),
+        ms(s.by_kind[2] + s.by_kind[4] + s.by_kind[5]),
         ms(s.by_kind[3]),
         ms(s.by_kind[1]),
         ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms
+        s.longest as f64 / spans.ticks_per_ms,
+        ms(s.by_kind[4]),
+        ms(s.by_kind[5]),
+        ms(s.by_kind[6])
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Sums;
+    use super::{Sums, stamp_kind};
+
+    #[test]
+    fn submissions_are_counted_by_what_the_other_queue_held() {
+        assert_eq!(stamp_kind(2, 2), 4);
+        assert_eq!(stamp_kind(2, 1), 5);
+        assert_eq!(stamp_kind(2, 0), 2);
+        assert_eq!(stamp_kind(0, 2), 6);
+        assert_eq!(stamp_kind(0, 1), 0);
+        assert_eq!(stamp_kind(1, 2), 1);
+        assert_eq!(stamp_kind(3, 2), 3);
+        assert_eq!(stamp_kind(9, 0), 3);
+    }
 
     #[test]
     fn submissions_add_up_without_counting_anything_twice() {

@@ -4183,7 +4183,7 @@ pub(crate) fn join_send() -> bool {
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
+    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(96).max(1)));
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
@@ -11851,9 +11851,11 @@ impl Meter {
                 tracing::info!(
                     target: victory_core::logging::STATS_TARGET,
                     "frame detail: copies {copy_ms:.1}ms {copy_mb:.1}MB, textures {texture_ms:.1}ms {texture_mb:.1}MB, \
-                     readback {back_ms:.1}ms {back_mb:.1}MB; heap_buf {picked:.1} passes {picked_ms:.1}ms; \
+                     readback {back_ms:.1}ms {back_mb:.1}MB; heap_buf {picked:.1} passes {picked_ms:.1}ms ({world_passes:.1} held to {world_ms}ms); \
                      tex_slots placed={placed} obj={objects}; picked_tex uploaded={picked_textures} ({picked_mb}MB) wait={picked_waiting} away={picked_away}; \
                      depth_uav made={du0} bound={du1} cleared={du2} refused={du3}; {refused}",
+                    world_passes = crate::draw::HEAP_TEXTURES_WORLD.swap(0, Ordering::Relaxed) as f64 / frames,
+                    world_ms = crate::draw::world_stage_ms(),
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
@@ -14373,4 +14375,24 @@ pub(crate) fn title_queue_kind(kind: u32) {
     spans::title_queue_kind(kind);
     #[cfg(not(feature = "diagnostics"))]
     let _ = kind;
+}
+
+/// Whether the line is to say what the other title queues held when a
+/// submission goes ([`title_queue_peer`]): with the card's stamps only.
+#[inline]
+pub(crate) fn title_queue_peers_wanted() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return spans::wanted();
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// What the other title queues held when the submission this thread makes
+/// next went (`crate::queue::behind`'s `PEER_*`).
+#[inline]
+pub(crate) fn title_queue_peer(peer: u8) {
+    #[cfg(feature = "diagnostics")]
+    spans::title_queue_peer(peer);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = peer;
 }

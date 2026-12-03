@@ -1046,6 +1046,9 @@ mod heap_range_tests {
 pub(crate) static HEAP_TEXTURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+/// Passes held to the world's few milliseconds ([`world_stage_ms`]), since
+/// the last frame line.
+pub(crate) static HEAP_TEXTURES_WORLD: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
@@ -3169,7 +3172,10 @@ impl State {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
         } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            // In the world, no more than the main pass may take ([`world_stage_ms`]).
+            let world_ms = world_stage_ms();
+            let ms = if world_ms > 0 && world_frame(frame) { early_ms.min(world_ms) } else { early_ms };
+            (ms, 64 << 20)
         } else {
             return;
         };
@@ -3574,16 +3580,26 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
+        static SPAN_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let asked_span = *SPAN_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok())
+        });
+        let world = asked_span.is_none() && world_stage_ms() > 0 && world_frame(frame);
+        let span = std::time::Duration::from_millis(if world { world_stage_ms() } else { asked_span.unwrap_or(250) });
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget. (In the world
+        // the bytes alone: the time is what the frame waits for.)
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = if catchup && on_time >= 1024 {
+            (per_frame * 3, if world { span } else { span * 3 })
+        } else {
+            (per_frame, span)
+        };
+        if world {
+            HEAP_TEXTURES_WORLD.fetch_add(1, Ordering::Relaxed);
+        }
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -4326,16 +4342,31 @@ impl State {
             self.keep_pyramid(list);
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
-            && self.ambient(list, p, role, [x, y, z])
-        {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+        #[cfg(feature = "diagnostics")]
+        let mut ambient_ran: Option<bool> = None;
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+            if matches!(role, crate::ambient::Role::Resolve { .. })
+                && crate::live::FRAMEGEN.get()
+                && !crate::ambient::on()
+                && let Some(t) = p.stages.first().map(|s| s.translated())
+            {
+                let _ = self.table_camera(t, crate::ambient::VIEW_RESOLVE, true);
+            }
+            let ran = crate::ambient::on() && self.ambient(list, p, role, [x, y, z]);
+            #[cfg(feature = "diagnostics")]
+            {
+                ambient_ran = Some(ran);
+            }
+            if ran {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
         }
+        #[cfg(feature = "diagnostics")]
+        self.diag_after_compute(list, p, false, [x, y, z], ambient_ran);
     }
 
     /// With `VICTORY_RT_STAMPS`, a timestamp ahead of a dispatch of `p` if
@@ -4376,9 +4407,21 @@ impl State {
         let handle = |kind: ResourceType, at: (u8, u32)| self.table_handle(t, true, kind, at);
         match role {
             Role::RayMiss => {
+                let is_sky_cube = |p: &D3D12_RESOURCE_DESC| {
+                    p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && matches!(p.Format.0, 67 | 42)
+                        && p.DepthOrArraySize >= 6
+                };
                 let probe = entry(ResourceType::Srv, SKY_PROBE)
-                    .filter(|(p, _)| {
-                        p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && p.Format.0 == 67 && p.DepthOrArraySize == 6
+                    .filter(|(p, _)| is_sky_cube(p))
+                    .or_else(|| {
+                        t.used
+                            .iter()
+                            .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && u.slot <= 1)
+                            .find_map(|u| {
+                                self.table_view(t, true, ResourceType::Srv, (u.slot, u.table_offset_dwords))
+                                    .filter(|(p, _)| is_sky_cube(p) && p.Width == u64::from(p.Height) && p.Width >= 32)
+                            })
                     })
                     .map(|(_, h)| h);
                 let raymiss_views = (
@@ -4394,9 +4437,12 @@ impl State {
                     && (out_d.Width, out_d.Height) == (dep_d.Width, dep_d.Height)
                     && (out_d.Width, out_d.Height) == (meta_d.Width, meta_d.Height)
                 {
+                    if probe.is_none() {
+                        once!("no sky probe after CS_RayMiss (raymiss bound without probe)");
+                    }
                     let camera = crate::live::AMBIENT_CAMERA
                         .get()
-                        .then(|| self.table_camera(t, VIEW_RAYMISS))
+                        .then(|| self.table_camera(t, VIEW_RAYMISS, false))
                         .flatten();
                     return crate::ambient::after(list, role, &Views {
                         image: out_h,
@@ -4412,6 +4458,8 @@ impl State {
                 }
                 let Some(probe) = probe else {
                     once!("no sky probe after CS_RayMiss: another table");
+                    #[cfg(feature = "diagnostics")]
+                    crate::indoor_diag::note_ambient_skip(role, "raymiss_no_probe_and_no_2d_views");
                     return false;
                 };
                 return crate::ambient::after(list, role, &Views {
@@ -4450,7 +4498,7 @@ impl State {
                 };
                 let camera = crate::live::AMBIENT_CAMERA
                     .get()
-                    .then(|| self.table_camera(t, VIEW_SECONDARY))
+                    .then(|| self.table_camera(t, VIEW_SECONDARY, false))
                     .flatten();
                 return crate::ambient::after(list, role, &Views {
                     image,
@@ -4550,6 +4598,8 @@ impl State {
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
+            #[cfg(feature = "diagnostics")]
+            crate::indoor_diag::note_ambient_skip(role, "missing_image_or_depth_in_table");
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
@@ -4560,23 +4610,34 @@ impl State {
             || volume != matches!(role, Role::Air | Role::Alpha)
         {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            #[cfg(feature = "diagnostics")]
+            crate::indoor_diag::note_ambient_skip(role, "image_format_or_size_mismatch");
             return false;
         }
+        let feed_framegen = matches!(role, Role::Resolve { .. }) && crate::live::FRAMEGEN.get();
         let camera = role
             .view_slot()
-            .filter(|_| crate::live::AMBIENT_CAMERA.get())
-            .and_then(|at| self.table_camera(t, at));
+            .filter(|_| crate::live::AMBIENT_CAMERA.get() || feed_framegen)
+            .and_then(|at| self.table_camera(t, at, feed_framegen))
+            .filter(|_| crate::live::AMBIENT_CAMERA.get());
         if role.view_slot().is_some() && crate::live::AMBIENT_CAMERA.get() && camera.is_none() {
             once!(?role, "no camera constants for the stand-in: using fallback 0.1 m / 0.45");
         }
         let raw_light = match role {
-            Role::Resolve { cb } => entry(ResourceType::Srv, if cb { RAW_LIGHT_CB } else { RAW_LIGHT })
-                .filter(|(d, _)| {
-                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                        && d.Format.0 == 67
-                        && (d.Width, d.Height) == (of.Width, of.Height)
-                })
-                .map(|(_, h)| h),
+            Role::Resolve { cb } => {
+                let found = entry(ResourceType::Srv, if cb { RAW_LIGHT_CB } else { RAW_LIGHT })
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && matches!(d.Format.0, 67 | 42)
+                            && d.Width >= 64
+                            && d.Height >= 64
+                    })
+                    .map(|(_, h)| h);
+                if found.is_none() {
+                    once!(cb, "no pre-temporal RAW_LIGHT SRV in resolve table: falling back to LIGHT");
+                }
+                found
+            }
             _ => None,
         };
         let view_buf = matches!(role, Role::Resolve { .. })
@@ -4595,9 +4656,15 @@ impl State {
         })
     }
 
-    /// Reads `[near, tan_y]` from the title's 288-byte view constants buffer
-    /// SRV at `(slot, offset)` of the bound compute table.
-    fn table_camera(&self, t: &crate::pipeline::Translated, (slot, offset): (u8, u32)) -> Option<[f32; 2]> {
+    /// Reads `[near, tan_y]` (and, when `feed_framegen` is set, the full 3D
+    /// camera frame for [`crate::framegen`]) from the title's 288-byte view
+    /// constants buffer SRV at `(slot, offset)` of the bound compute table.
+    fn table_camera(
+        &self,
+        t: &crate::pipeline::Translated,
+        (slot, offset): (u8, u32),
+        feed_framegen: bool,
+    ) -> Option<[f32; 2]> {
         t.used.iter().find(|u| {
             u.kind == ResourceType::Srv
                 && u.root == RootType::Table
@@ -4611,6 +4678,16 @@ impl State {
             View::Constant(address, size) => (*address, u64::from(*size)),
             other => crate::descriptor::host::buffer_range(other)?,
         };
+        if feed_framegen && len >= 224 {
+            let mut full = [0u8; 224];
+            if crate::host::read_into(address as *const u8, &mut full) {
+                if let Some(cf) = crate::ambient::camera_frame_from_view(&full) {
+                    crate::framegen::note_camera(cf.pos, cf.up, cf.right, cf.forward);
+                    return Some([cf.near, cf.tan_y]);
+                }
+                return crate::ambient::camera_from_view(&full[..60]);
+            }
+        }
         if len < 60 {
             return None;
         }
@@ -4639,8 +4716,19 @@ impl State {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return None;
         };
-        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
-            View::Shader(r, _) | View::Unordered(r, ..) => r,
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let (resource, view_desc) = match &view {
+            View::Shader(r, d) => (*r, *d),
+            View::Unordered(r, _, d) => (*r, *d),
+            View::Placed(false, ..) => match crate::descriptor::host::placed_texture(&view)? {
+                View::Shader(r, d) => (r, d),
+                _ => return None,
+            },
+            View::Placed(true, res, d) if res[0] != 1 => {
+                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                let tex = crate::resource::texture_at(address, res)?;
+                (tex as usize, d[..10].try_into().ok())
+            }
             _ => return None,
         };
         let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
@@ -4649,7 +4737,16 @@ impl State {
         };
         let host = crate::resource::host_resource(resource as This)?;
         // SAFETY: a live resource.
-        let desc = unsafe { host.GetDesc() };
+        let mut desc = unsafe { host.GetDesc() };
+        if let Some(vd) = view_desc {
+            let fmt = crate::resource::pc_format(vd[0]);
+            if fmt != 0 {
+                desc.Format.0 = fmt as i32;
+            }
+            if matches!(kind, ResourceType::Srv) && matches!(vd[1], 9 | 10) {
+                desc.DepthOrArraySize = desc.DepthOrArraySize.max(6);
+            }
+        }
         Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
     }
 
@@ -4705,6 +4802,195 @@ impl State {
             _ => false,
         };
         if done {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn diag_describe_view(&self, view: &View) -> String {
+        match view {
+            View::Shader(r, vd) | View::Unordered(r, _, vd) => {
+                let (vfmt, vdim) = vd.map_or((0, 0), |v| (crate::resource::pc_format(v[0]), v[1]));
+                match crate::resource::host_resource(*r as This) {
+                    Some(host) => {
+                        // SAFETY: live host resource.
+                        let d = unsafe { host.GetDesc() };
+                        format!(
+                            "Res({r:#x} {}x{}x{} dim={} fmt={}->{vfmt} vdim={vdim})",
+                            d.Width, d.Height, d.DepthOrArraySize, d.Dimension.0, d.Format.0
+                        )
+                    }
+                    None => format!("Res({r:#x} no_host vfmt={vfmt} vdim={vdim})"),
+                }
+            }
+            View::Placed(rw, res, d) => {
+                let addr = u64::from(d[10]) | u64::from(d[11]) << 32;
+                let rfmt = crate::resource::pc_format(res[8]);
+                let vfmt = crate::resource::pc_format(d[0]);
+                let host_id = if res[0] != 1 {
+                    crate::resource::texture_at_made(addr, res).map(|t| t as usize)
+                } else {
+                    None
+                };
+                format!(
+                    "Placed({}{addr:#x} k={} {}x{}x{} fmt={rfmt}->{vfmt} vdim={} host={host_id:#x?})",
+                    if *rw { "rw " } else { "" },
+                    res[0],
+                    res[4],
+                    res[6],
+                    res[7] & 0xffff,
+                    d[1],
+                )
+            }
+            View::Constant(addr, sz) => format!("CBuf({addr:#x} len={sz})"),
+            other => crate::descriptor::host::buffer_range(other)
+                .map_or_else(|| "other".into(), |(a, l)| format!("Buf({a:#x} len={l})")),
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn diag_table_bindings(&self, p: &HostPipeline, compute: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let views = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten();
+        for stage in &p.stages {
+            if !compute && stage.shader.stage != "pixel" && p.stages.iter().any(|s| s.shader.stage == "pixel") {
+                continue;
+            }
+            let st_ch = stage.shader.stage.chars().next().unwrap_or('?');
+            let t = stage.translated();
+            let mut used: Vec<_> = t
+                .used
+                .iter()
+                .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Srv | ResourceType::Uav))
+                .collect();
+            used.sort_unstable_by_key(|u| (u.kind == ResourceType::Srv, u.slot, u.table_offset_dwords));
+            for u in used.into_iter().take(28) {
+                let desc = match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(Root::Table(table)) => match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                        Some(v) => self.diag_describe_view(&v),
+                        None => "null_view".into(),
+                    },
+                    _ => "no_table".into(),
+                };
+                let kind = if u.kind == ResourceType::Uav { "UAV" } else { "SRV" };
+                out.push(format!("{st_ch}({},{}) {kind}={desc}", u.slot, u.table_offset_dwords));
+            }
+            if let Some(vh) = views {
+                let mut ud_added = 0usize;
+                for u in &t.host.user_data {
+                    if ud_added >= 8 {
+                        break;
+                    }
+                    let v = match u.root {
+                        RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
+                        _ => self.user_value(compute, u.slot, u.root, u.dword),
+                    };
+                    let index = if u.root == RootType::Table { v / 32 } else { v };
+                    if index > 0
+                        && let Some(slot_desc) = vh.describe_slot(index)
+                    {
+                        out.push(format!("{st_ch}[u{}->heap {index}: {slot_desc}]", u.index));
+                        ud_added += 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn diag_targets_summary(&self) -> String {
+        use std::fmt::Write;
+        let described = |t: usize| {
+            crate::resource::host_made(t as This).map(|r| {
+                // SAFETY: live resource.
+                let d = unsafe { r.GetDesc() };
+                format!("{t:#x}:{}x{}f{}", d.Width, d.Height, d.Format.0)
+            })
+        };
+        let mut s = String::new();
+        let rts: Vec<String> = self.targets.iter().filter_map(|&t| described(t)).collect();
+        let _ = write!(s, "[{}]", rts.join(","));
+        if let Some(dep) = described(self.depth) {
+            let _ = write!(s, "+D({dep})");
+        }
+        if let Some(sc) = self.scissors.first() {
+            let _ = write!(s, " sc({},{},{},{})", sc.left, sc.top, sc.right, sc.bottom);
+        }
+        s
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn diag_after_compute(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        indirect: bool,
+        groups: [u32; 3],
+        ambient_ran: Option<bool>,
+    ) {
+        let Some((info, uavs)) = crate::indoor_diag::note_compute_dispatch(
+            self.pipeline,
+            p,
+            indirect,
+            groups,
+            ambient_ran,
+            || self.diag_table_bindings(p, true),
+        ) else {
+            return;
+        };
+        if uavs.is_empty() || self.heaps[0] == 0 {
+            return;
+        }
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        let amb = crate::ambient::diag_buffers();
+        let mut changed = false;
+        for (slot, offset) in uavs.into_iter().take(3) {
+            let Some((uav_desc, uav_h)) = self.table_view(t, true, ResourceType::Uav, (slot, offset)) else {
+                continue;
+            };
+            let big_enough = if uav_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                uav_desc.Width >= 32 && uav_desc.Height >= 16
+            } else {
+                uav_desc.Width >= 64 && uav_desc.Height >= 64
+            };
+            if !big_enough {
+                continue;
+            }
+            // Look for a matching 2D R32_FLOAT scene depth SRV in the same shader's tables.
+            let depth_h = (uav_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+                .then(|| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                        .find_map(|u| {
+                            let (sd, sh) = self.table_view(t, true, ResourceType::Srv, (u.slot, u.table_offset_dwords))?;
+                            (sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                                && sd.Format.0 == 41
+                                && sd.Width == uav_desc.Width
+                                && sd.Height == uav_desc.Height)
+                                .then_some(sh)
+                        })
+                })
+                .flatten();
+            let camera = p
+                .stages
+                .first()
+                .and_then(|s| s.shader.ambient)
+                .and_then(|r| r.view_slot())
+                .and_then(|at| self.table_camera(t, at, false))
+                .unwrap_or([0.1, 0.45]);
+            let label = format!("{}({slot},{offset})", info.key);
+            if crate::indoor_diag::sample_compute_uav(list, label, &uav_desc, uav_h, depth_h, camera, amb) {
+                changed = true;
+            }
+        }
+        if changed {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
@@ -6440,6 +6726,15 @@ impl State {
         {
             self.light_probe(list, p, false);
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(p) = p {
+            crate::indoor_diag::note_graphics_draw(
+                self.pipeline,
+                p,
+                || self.diag_targets_summary(),
+                || self.diag_table_bindings(p, false),
+            );
+        }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
@@ -6775,14 +7070,22 @@ impl State {
         }
         if kind == DISPATCH {
             self.buffers_written();
+            #[cfg(feature = "diagnostics")]
+            let mut ambient_ran: Option<bool> = None;
             // The reflections' resolve runs indirectly (`crate::ambient`).
-            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && crate::ambient::on()
-                && self.ambient(list, p, role, [0, 0, 0])
-            {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+                let ran = crate::ambient::on() && self.ambient(list, p, role, [0, 0, 0]);
+                #[cfg(feature = "diagnostics")]
+                {
+                    ambient_ran = Some(ran);
+                }
+                if ran {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
             }
+            #[cfg(feature = "diagnostics")]
+            self.diag_after_compute(list, p, true, [max, 0, 0], ambient_ran);
         } else {
             self.drew(list, Some(p));
         }
@@ -7861,6 +8164,41 @@ fn frame_ms(frame: u64, now: u64) -> u64 {
         last.1 = now;
     }
     (last.2 as u64).max(1)
+}
+
+/// The milliseconds one pass of [`State::heap_textures`] may take in a frame
+/// of the world (`VICTORY_TEXTURE_WORLD_MS`, 3 if not given; 0: the loading
+/// budget in every frame, as before).
+pub(crate) fn world_stage_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_WORLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3)
+    })
+}
+
+fn world_draws() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_WORLD_DRAWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000)
+    })
+}
+
+fn world_frame(frame: u64) -> bool {
+    use std::sync::Mutex;
+    static SEEN: Mutex<(u64, u64, bool)> = Mutex::new((u64::MAX, 0, false));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (was, drawn_then, world) = *seen;
+    if was == frame {
+        return world;
+    }
+    let now = drawn();
+    let world = was != u64::MAX && frame > was && world_by_draws(now.saturating_sub(drawn_then), frame - was);
+    *seen = (frame, now, world);
+    world
+}
+
+fn world_by_draws(draws: u64, frames: u64) -> bool {
+    frames > 0 && draws / frames >= world_draws()
 }
 
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM

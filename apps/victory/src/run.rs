@@ -39,7 +39,24 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
-/// Patches `prepared` for the PC FSR upscaler at 4K with `preset` and loads
+/// Declares Per-Monitor v2 DPI awareness before any title window or screen
+/// metric is queried, preventing Windows 125%/150% display scaling from
+/// shrinking `SM_CXSCREEN` / `SPI_GETWORKAREA` or stretching the UI.
+#[cfg(windows)]
+fn enable_dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+        SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: plain process-wide Win32 DPI context calls; harmless if already set.
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        }
+    }
+}
+
+/// Patches `prepared` for the PC FSR upscaler with `preset` and loads
 /// AMD's DLL (and frame generation's, if asked for); the image cache folder
 /// of the patched image. `from_menu`: the profile is the menu's choice, so
 /// Applies the Series X 4K profile to `prepared` and selects either NVIDIA
@@ -99,9 +116,15 @@ fn use_fsr(
             "FSR profile from the menu's choice for this start (no VICTORY_FSR_4K)"
         );
     }
+    let output = victory_loader::resolution::asked_output().unwrap_or((3840, 2160));
     // SAFETY: Windows supports setting the environment across threads.
     // No title code has run or queried DXGI yet.
-    unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+    unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", output.0, output.1)) };
+    tracing::info!(
+        output = ?[output.0, output.1],
+        render = ?preset.render_size_for(output),
+        "FSR output size (VICTORY_OUTPUT; 3840x2160 without it)"
+    );
     cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))
 }
 
@@ -119,6 +142,7 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        enable_dpi_awareness();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -449,12 +473,19 @@ pub fn run(
         unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // VICTORY_UPSCALER; each off without it). When PC FSR is active, patch
+    // only the output resolution + backbuffer pool check so FSR upscales to
+    // VICTORY_OUTPUT (e.g. 1920x1080 or 2560x1440 instead of forced 4K).
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    if execute {
         let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        if fsr.is_some() {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { victory_loader::resolution::apply_output_only(image.base(), size) };
+        } else {
+            // SAFETY: as above.
+            unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        }
     }
     // Experimental glass screen-space reflections (VICTORY_GLASS_SSR=1):
     // widens the reflection pre-pass SSR mask from opaque+water (0x05) to

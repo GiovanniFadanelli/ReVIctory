@@ -176,7 +176,7 @@ fn lane_core() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_none_or(|v| v != "0"))
 }
 
 /// Whether the submitting thread and those it waits for run at a priority the
@@ -258,8 +258,10 @@ pub(crate) fn settle() {
             Some((own, _)) if part == Part::Lane => own,
             _ => &helpers,
         };
+        // (No sets, where the processors are all alike: any processor.)
+        let at = if sets.is_empty() { null } else { sets.as_ptr() };
         // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
         // (A thread beside the frame keeps what it has.)
         if part != Part::Beside {
             // SAFETY: as above.
@@ -321,10 +323,11 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
-        return;
-    }
+    // All alike (or nothing known): no processors to ask for, but the thread
+    // is still told its priority ([`lane_priority`]). The title's job workers
+    // run at "highest" on any processor, and on one with equal cores (a
+    // 14-core Xeon E5 v4) the submitting thread and its helpers stayed under
+    // them: the switch did nothing there.
     // SAFETY: our own thread; the handle stays open.
     let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
     if thread.is_null() {
@@ -333,7 +336,11 @@ fn ask(what: &str, from: u32) {
     }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part_of(what)));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    if fast.is_empty() {
+        tracing::info!(what, of, "the processors are all alike: the thread is told its priority only (VICTORY_LANE_PRIORITY)");
+    } else {
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    }
 }
 
 /// Whether the title's threads run on any processor (`VICTORY_TITLE_FREE=1`;
@@ -394,6 +401,19 @@ fn list_priority() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_PRIORITY"))
 }
 
+/// Whether the list translators run at "highest" (`VICTORY_LIST_PRIORITY=2`,
+/// or `VICTORY_LIST_HIGHEST` named in `VICTORY_AB`), as the title's eight job
+/// workers do: at "above normal" one that woke still took the processor from
+/// a translator in the middle of a list.
+fn list_highest() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_HIGHEST") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIST_PRIORITY").is_ok_and(|v| v.trim() == "2"))
+}
+
 /// Whether the list translators prefer the processors the threads a frame
 /// waits for do not ([`fast_of`]: on a processor with two core complexes the
 /// other one) (`VICTORY_LIST_OTHER=1`; off: any processor, as before). With the
@@ -441,7 +461,7 @@ fn lists_settle() {
     use windows_sys::Win32::System::Threading::{SetThreadPriority, SetThreadSelectedCpuSets};
     // (With both off nothing was asked of the system before, nor is now.)
     static ASKED_FOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(list_priority() || list_other() || stage() >= 3 || ASKED_FOR.load(std::sync::atomic::Ordering::Relaxed)) {
+    if !(list_priority() || list_highest() || list_other() || stage() >= 3 || ASKED_FOR.load(std::sync::atomic::Ordering::Relaxed)) {
         return;
     }
     ASKED_FOR.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -451,7 +471,7 @@ fn lists_settle() {
         // SAFETY: a handle kept open, and the system's own set ids (none: all).
         unsafe {
             SetThreadSelectedCpuSets(thread as _, if own.is_empty() { std::ptr::null() } else { own.as_ptr() }, own.len() as u32);
-            SetThreadPriority(thread as _, i32::from(list_priority()));
+            SetThreadPriority(thread as _, if list_highest() { 2 } else { i32::from(list_priority()) });
         }
     }
 }

@@ -663,6 +663,80 @@ pub(crate) fn submitted_prepare(id: u64) {
 /// first form).
 static PREPARE_V2: AtomicBool = AtomicBool::new(false);
 
+/// Decoded 3D main-view camera pose for [`ffi::PrepareV2`] and camera-cut
+/// detection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CameraVectors {
+    position: [f32; 3],
+    up: [f32; 3],
+    right: [f32; 3],
+    forward: [f32; 3],
+}
+
+impl CameraVectors {
+    const IDENTITY: Self = Self {
+        position: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        right: [1.0, 0.0, 0.0],
+        forward: [0.0, 0.0, 1.0],
+    };
+}
+
+/// `(latest, previous_prepared, cut_pending)`.
+static CAMERA_POSE: Mutex<(Option<CameraVectors>, Option<CameraVectors>, bool)> =
+    Mutex::new((None, None, false));
+
+fn is_camera_cut(prev: &CameraVectors, next: &CameraVectors) -> bool {
+    let dx = next.position[0] - prev.position[0];
+    let dy = next.position[1] - prev.position[1];
+    let dz = next.position[2] - prev.position[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let dot_fwd = prev.forward[0] * next.forward[0]
+        + prev.forward[1] * next.forward[1]
+        + prev.forward[2] * next.forward[2];
+    dist_sq > 144.0 || dot_fwd < 0.35
+}
+
+fn effective_meters(meters: f32) -> f32 {
+    if meters.is_finite() && meters > 0.0 { meters } else { 1.0 }
+}
+
+/// Records the latest decoded main-view camera pose from the title's 288-byte
+/// view constants buffer.
+pub(crate) fn note_camera(
+    position: [f32; 3],
+    up: [f32; 3],
+    right: [f32; 3],
+    forward: [f32; 3],
+) {
+    let next = CameraVectors {
+        position,
+        up,
+        right,
+        forward,
+    };
+    let mut guard = CAMERA_POSE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.0.as_ref()
+        && is_camera_cut(prev, &next)
+    {
+        guard.2 = true;
+    }
+    guard.0 = Some(next);
+}
+
+fn take_camera_for_prepare() -> (CameraVectors, bool) {
+    let mut guard = CAMERA_POSE.lock().unwrap_or_else(|e| e.into_inner());
+    let pose = guard.0.unwrap_or(CameraVectors::IDENTITY);
+    let mut cut = std::mem::replace(&mut guard.2, false);
+    if let (Some(prev), Some(cur)) = (guard.1.as_ref(), guard.0.as_ref())
+        && is_camera_cut(prev, cur)
+    {
+        cut = true;
+    }
+    guard.1 = guard.0;
+    (pose, cut)
+}
+
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -808,6 +882,9 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     // under the state's lock. Which present a pass is for is known when its
     // list is submitted: [`submitted_prepare`].)
     let frame = PREPARE_ID.load(Relaxed) + 1;
+    let (camera, cut) = take_camera_for_prepare();
+    let reset = inputs.reset || cut;
+    let meters = effective_meters(inputs.meters);
     let v1 = ffi::Prepare {
         header: ffi::Header::new(ffi::PREPARE),
         frame,
@@ -817,28 +894,28 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         jitter: inputs.jitter,
         motion_scale: inputs.motion_scale,
         frame_time_ms: inputs.frame_time_ms,
-        reset: inputs.reset,
+        reset,
         near: inputs.near,
         far: inputs.far,
         fov: inputs.fov,
-        meters: inputs.meters,
+        meters,
         depth: inputs.depth,
         motion: inputs.motion,
     };
     let code = if PREPARE_V2.load(Relaxed) {
-        prepare_v2(api, generator, v1)
+        prepare_v2(api, generator, v1, camera)
     } else {
         let mut v1 = v1;
         // SAFETY: a prepare description on a live context, recording on the
         // title's open host list; the textures are held by that list.
         let code = serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v1.header) });
         if code == ffi::UNKNOWN_DESCTYPE || code == ffi::NO_SUPPORT_NEW_DESCTYPE {
-            tracing::warn!(
+            tracing::info!(
                 code,
-                "FidelityFX frame generation refused the prepare pass without camera vectors; sent from now on with fixed ones (the upscaler's dispatch has no camera position), which may cost quality"
+                "FidelityFX frame generation requested PrepareV2 camera vectors; using decoded view constants"
             );
             PREPARE_V2.store(true, Relaxed);
-            prepare_v2(api, generator, v1)
+            prepare_v2(api, generator, v1, camera)
         } else {
             code
         }
@@ -851,7 +928,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         );
         return false;
     }
-    if inputs.reset {
+    if reset {
         RESET.store(true, Relaxed);
     }
     PREPARE_ID.store(frame, Relaxed);
@@ -863,12 +940,13 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
             jitter = ?inputs.jitter,
             motion_scale = ?inputs.motion_scale,
             frame_time_ms = inputs.frame_time_ms,
-            reset = inputs.reset,
+            reset,
             near = inputs.near,
             far = inputs.far,
             fov = inputs.fov,
-            meters = inputs.meters,
+            meters,
             v2 = PREPARE_V2.load(Relaxed),
+            camera_pos = ?camera.position,
             depth = ?inputs.depth.description,
             motion = ?inputs.motion.description,
             "FidelityFX frame generation: what a prepare pass is given"
@@ -878,14 +956,19 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     true
 }
 
-fn prepare_v2(api: &Api, generator: &mut Generator, mut v1: ffi::Prepare) -> u32 {
+fn prepare_v2(
+    api: &Api,
+    generator: &mut Generator,
+    mut v1: ffi::Prepare,
+    camera: CameraVectors,
+) -> u32 {
     v1.header.kind = ffi::PREPARE_V2;
     let mut v2 = ffi::PrepareV2 {
         v1,
-        position: [0.0; 3],
-        up: [0.0, 1.0, 0.0],
-        right: [1.0, 0.0, 0.0],
-        forward: [0.0, 0.0, 1.0],
+        position: camera.position,
+        up: camera.up,
+        right: camera.right,
+        forward: camera.forward,
     };
     // SAFETY: as for the first form.
     serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v2.v1.header) })
@@ -2008,5 +2091,36 @@ mod tests {
             "{line}"
         );
         set_status(Status::Off);
+    }
+
+    #[test]
+    fn camera_pose_detects_cuts_and_normalizes_meters() {
+        assert_eq!(effective_meters(0.0), 1.0);
+        assert_eq!(effective_meters(-1.0), 1.0);
+        assert_eq!(effective_meters(f32::NAN), 1.0);
+        assert_eq!(effective_meters(0.5), 0.5);
+
+        *CAMERA_POSE.lock().unwrap() = (None, None, false);
+        note_camera([10.0, 20.0, 1.5], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let (p0, cut0) = take_camera_for_prepare();
+        assert_eq!(p0.position, [10.0, 20.0, 1.5]);
+        assert!(!cut0);
+
+        // Smooth motion while driving (~2.5 m step, slight turn): no cut.
+        note_camera([10.0, 22.5, 1.5], [0.0, 0.0, 1.0], [0.98, -0.2, 0.0], [0.2, 0.98, 0.0]);
+        let (_, cut1) = take_camera_for_prepare();
+        assert!(!cut1);
+
+        // Hard camera cut (50 m jump): triggers single-frame reset.
+        note_camera([70.0, 22.5, 1.5], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let (_, cut2) = take_camera_for_prepare();
+        assert!(cut2);
+        let (_, cut3) = take_camera_for_prepare();
+        assert!(!cut3);
+
+        // 180-degree camera flip at same spot: triggers single-frame reset.
+        note_camera([70.0, 22.5, 1.5], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+        let (_, cut4) = take_camera_for_prepare();
+        assert!(cut4);
     }
 }

@@ -151,7 +151,7 @@ pub(crate) struct ReflectKind {
     /// Candidate `(root parameter, dwords into table)` places for the
     /// reflections image (the same image twice, the second if the first is not
     /// read).
-    pub(crate) slots: [(u8, u32); 2],
+    pub(crate) slots: &'static [(u8, u32)],
     /// Where the surface's depth SRV sits in the compute table.
     pub(crate) depth: (u8, u32),
 }
@@ -245,8 +245,12 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
     } else if has(b"CS_TemporalResolveOpaque") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_PLAIN, depth: REFLECT_DEPTH }))
+    } else if has(b"CS_TemporalResolve2_Alpha") {
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED, depth: REFLECT_DEPTH }))
     } else if has(b"CS_TemporalResolve1_Alpha") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
+    } else if has(b"CS_TemporalResolveAlpha") {
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_ALPHA_PLAIN, depth: REFLECT_DEPTH }))
     } else if has(b"CS_TemporalResolve2_Water") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED, depth: WATER_DEPTH }))
     } else if has(b"CS_TemporalResolve1_Water") {
@@ -286,10 +290,19 @@ pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the reflections' resolve writes them (R9G9B9E5 as 32-bit integers,
 /// the picture's size; the same image twice, the second if the first is not
 /// read) and where it reads the scene's depth (capture-2, list 218).
-pub(crate) const REFLECTED: [(u8, u32); 2] = [(1, 128), (1, 144)];
-pub(crate) const REFLECTED_1: [(u8, u32); 2] = [(1, 136), (1, 152)];
-pub(crate) const REFLECTED_PLAIN: [(u8, u32); 2] = [(1, 120), (1, 136)];
-pub(crate) const REFLECTED_WATER_PLAIN: [(u8, u32); 2] = [(1, 80), (1, 88)];
+pub(crate) const REFLECTED: &[(u8, u32)] = &[(1, 128), (1, 144)];
+pub(crate) const REFLECTED_1: &[(u8, u32)] = &[(1, 136), (1, 152)];
+pub(crate) const REFLECTED_PLAIN: &[(u8, u32)] = &[(1, 120), (1, 136)];
+pub(crate) const REFLECTED_WATER_PLAIN: &[(u8, u32)] = &[(1, 80), (1, 88)];
+pub(crate) const REFLECTED_ALPHA_PLAIN: &[(u8, u32)] = &[
+    (1, 120),
+    (1, 136),
+    (1, 128),
+    (1, 144),
+    (1, 152),
+    (1, 80),
+    (1, 88),
+];
 pub(crate) const REFLECT_DEPTH: (u8, u32) = (0, 752);
 /// Where the water reflection resolves read the water surface's depth
 /// (R32_FLOAT, `lower_bound: 395`, capture-2 list 213).
@@ -339,21 +352,19 @@ pub(crate) const FALLBACK_CAMERA: [f32; 2] = [0.1, 0.45];
 /// Full camera frame decoded from the title's 288-byte view constants buffer
 /// (basis vectors, world camera position solved from frustum planes 0..2, and
 /// perspective parameters). Mirrors `decode_view288` in `SOURCE_EXT`.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-struct CameraFrame {
-    pos: [f32; 3],
-    right: [f32; 3],
-    up: [f32; 3],
-    forward: [f32; 3],
-    tan_x: f32,
-    tan_y: f32,
-    near: f32,
-    far: f32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CameraFrame {
+    pub(crate) pos: [f32; 3],
+    pub(crate) right: [f32; 3],
+    pub(crate) up: [f32; 3],
+    pub(crate) forward: [f32; 3],
+    pub(crate) tan_x: f32,
+    pub(crate) tan_y: f32,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
 }
 
-#[cfg(test)]
-fn camera_frame_from_view(bytes: &[u8]) -> Option<CameraFrame> {
+pub(crate) fn camera_frame_from_view(bytes: &[u8]) -> Option<CameraFrame> {
     if bytes.len() < 224 {
         return None;
     }
@@ -506,6 +517,24 @@ pub(crate) fn raymiss_reflect_at_start() -> f32 {
     reflect_parse(std::env::var("VICTORY_REFLECT_RAYMISS").ok().as_deref())
 }
 
+/// What says a view is out of doors for the reflections' bound
+/// (`VICTORY_REFLECT_OUTDOORS`, local): unset or `1`: sky in the view or the
+/// title's own light, as before; `0`: only the title's own light (indoors it
+/// leaves black), so that sky seen through a room's windows no longer counts
+/// the room as out of doors and its floors keep the bound (the sky's white,
+/// speckled "frost" on wooden floors of a sunlit living room, 2026-11-30);
+/// `-1`: never (the bound everywhere).
+fn reflect_outdoors() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_REFLECT_OUTDOORS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+    })
+}
+
 fn raymiss_reflect_level() -> f32 {
     if matches!(set(), Set::Estimate(_)) { crate::live::REFLECT_RAYMISS.get().max(0.0) } else { 0.0 }
 }
@@ -538,6 +567,25 @@ fn laser_depth_on() -> bool {
 
 fn particle_depth_on() -> bool {
     crate::live::PARTICLE_DEPTH.get()
+}
+
+/// Default upper-bound multiple for volumetric air scattering indoors when
+/// `VICTORY_AMBIENT_AIR` is not set (`0` or `off` turns it off).
+const AIR_DEFAULT: f32 = 2.5;
+
+/// The air scattering stand-in for the run's start (`VICTORY_AMBIENT_AIR`):
+/// upper-bound multiple of the light around (unset or `on`: [`AIR_DEFAULT`];
+/// `0` or `off`: off).
+pub(crate) fn air_at_start() -> f32 {
+    air_parse(std::env::var("VICTORY_AMBIENT_AIR").ok().as_deref())
+}
+
+fn air_parse(set: Option<&str>) -> f32 {
+    match set.map(str::trim) {
+        None | Some("") | Some("on") => AIR_DEFAULT,
+        Some("0") | Some("off") => 0.0,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+    }
 }
 
 /// Default upper-bound multiple for the alpha light froxels when
@@ -873,11 +921,27 @@ float outdoors() {
 // not read (the test off, or no probe found in the resolve's table).
 float sky_lit_of(float t) {
     float4 sky_probe = asfloat(stats.Load4(PROBE_AT));
-    if (sky_probe.w <= 0.0) return 1.0;
+    if (sky_probe.w <= 0.0) {
+        float fallback_sky = max(energy(cells[CELLS].rgb) * 8.0, 4.0);
+        return smoothstep(LIT_FROM, LIT_TO, t / fallback_sky);
+    }
     return smoothstep(LIT_FROM, LIT_TO, t / max(energy(sky_probe.rgb), 1e-6));
 }
 float sky_lit() {
     return sky_lit_of(title_light());
+}
+
+// Upper bound blending indoor `cap` toward `has` (the title's sky-probe
+// radiance) as sky visibility `open` grows: log-space indoors (`lit == 0`) so
+// a bright daytime sky probe seen through a small doorway or window never
+// blows out a dark room into white speckles, becoming linear outdoors.
+float sky_top(float cap, float has, float open, float lit) {
+    float hi = max(has, cap);
+    float lo = max(cap, 1e-4);
+    float t = saturate(open);
+    float s = saturate(lit);
+    float log_top = lo * exp2(log2(max(hi / lo, 1.0)) * lerp(t * t, t, s));
+    return lerp(log_top, lerp(cap, hi, t), s);
 }
 
 // Corrupted probe colours (`VICTORY_AMBIENT_FILTER`):
@@ -905,6 +969,21 @@ bool garbage(float3 c) {
 #endif
 }
 
+// Catches NaN/Inf, magenta garbage, and uninitialized 0xffffffff R9G9B9E5 words
+// (which unpack to 65408.0 pure white single-pixel speckles on dark walls).
+bool corrupt_rgb(float3 c) {
+    return any(isnan(c)) || any(isinf(c)) || max(c.r, max(c.g, c.b)) > 1000.0 || garbage(c);
+}
+
+// Second-largest of four values via a branchless 4-input sorting network:
+// preserves 1D specular/lighting edges (where >= 2 of 4 cardinal neighbors are
+// bright) while rejecting isolated 1x1..3x3 probe/ray firefly dots.
+float second_of_4(float a, float b, float c, float d) {
+    float ab_hi = max(a, b), ab_lo = min(a, b);
+    float cd_hi = max(c, d), cd_lo = min(c, d);
+    return max(min(ab_hi, cd_hi), max(ab_lo, cd_lo));
+}
+
 // The octave of a brightness among BINS (0: black, below 2^-16).
 uint octave(float l) {
     return l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
@@ -928,9 +1007,10 @@ float quantile(uint bins[BINS], float share) {
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    int2 cp = clamp(p, int2(0, 0), int2(size) - 1);
+    float d = depth.Load(int3(cp, 0));
     float z = min(near / max(d, 1e-7), 1000.0);
-    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    float2 ndc = (float2(cp) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 
@@ -967,6 +1047,37 @@ void around(int2 p, float2 size, float z, float noise, out uint q[4], out float 
     }
 }
 
+// Projective depth check for forward reflected rays (`r.z > 0`): verifies that
+// marching from `c` along `r` actually reaches sky (`z > 900`) on screen
+// without hitting an indoor wall, ceiling or foreground obstacle first.
+float ray_sky_gate(float3 c, float3 r, float2 size) {
+    float3 far_pt = c + r * 500.0;
+    if (far_pt.z <= max(near, 0.05)) return 0.0;
+    float aspect = size.x / max(size.y, 1.0);
+    float2 uv = float2(far_pt.x / (far_pt.z * tan_y * aspect), -far_pt.y / (far_pt.z * tan_y)) * 0.5 + 0.5;
+    float2 edge = max(abs(uv - 0.5) - 0.5, 0.0);
+    float in_view = 1.0 - smoothstep(0.0, 0.12, length(edge));
+    if (in_view <= 0.0) return 0.0;
+    int2 sp = int2(uv * size);
+    int step_px = max(int(size.y * 0.008), 2);
+    float s0 = seen(sp, size).z > 900.0 ? 1.0 : 0.0;
+    float s1 = seen(sp + int2(step_px, 0), size).z > 900.0 ? 1.0 : 0.0;
+    float s2 = seen(sp - int2(step_px, 0), size).z > 900.0 ? 1.0 : 0.0;
+    float s3 = seen(sp + int2(0, step_px), size).z > 900.0 ? 1.0 : 0.0;
+    float s4 = seen(sp - int2(0, step_px), size).z > 900.0 ? 1.0 : 0.0;
+    float hit_sky = (s0 * 2.0 + s1 + s2 + s3 + s4) * (1.0 / 6.0);
+    if (hit_sky <= 0.0) return 0.0;
+    float3 mid_pt = c + r * min(c.z * 0.75 + 0.5, 6.0);
+    if (mid_pt.z > max(near, 0.05)) {
+        float2 mid_uv = float2(mid_pt.x / (mid_pt.z * tan_y * aspect), -mid_pt.y / (mid_pt.z * tan_y)) * 0.5 + 0.5;
+        if (mid_uv.x >= 0.0 && mid_uv.x <= 1.0 && mid_uv.y >= 0.0 && mid_uv.y <= 1.0) {
+            float mid_z = seen(int2(mid_uv * size), size).z;
+            if (mid_z < mid_pt.z - 0.25 && mid_z < 900.0) hit_sky *= 0.15;
+        }
+    }
+    return hit_sky * in_view;
+}
+
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -978,6 +1089,10 @@ uint pack(float3 c) {
     if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+float clean_energy(uint v) {
+    float3 c = unpack(v);
+    return corrupt_rgb(c) ? 0.0 : energy(c);
 }
 
 #ifdef KEEP
@@ -1126,11 +1241,12 @@ void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 red += w * L.r * dir;
                 green += w * L.g * dir;
                 blue += w * L.b * dir;
-                sky_whole += w_raw;
-                sky_toward += w_raw * dir;
+                float sw = is_sky ? (w_raw * 0.15) : w_raw;
+                sky_whole += sw;
+                sky_toward += sw * dir;
                 if (is_sky) {
-                    sky_share_acc += w_raw;
-                    sky_open += w_raw * dir;
+                    sky_share_acc += sw;
+                    sky_open += sw * dir;
                 }
             }
         }
@@ -1178,7 +1294,7 @@ void tally(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float z = seen(p, size).z;
             if (z > 900.0) continue;
             float3 c = unpack(light[p]);
-            if (garbage(c)) continue;
+            if (corrupt_rgb(c)) continue;
             float l = dot(c, LUMA);
             lsum += l;
             lmax = max(lmax, l);
@@ -1267,6 +1383,10 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     alpha_light.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
     float3 c = alpha_light[at];
+    if (corrupt_rgb(c) || any(c < 0.0)) {
+        alpha_light[at] = float3(0.0, 0.0, 0.0);
+        return;
+    }
     float has = energy(c);
     if (has <= 0.0) return;
 
@@ -1294,28 +1414,41 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
 
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    // Gate `LOCAL_AT` by actual sky presence (`sky_here`) so an indoor lamp or
+    // leaked sun sliver in a closed room (`gt == 0`, `gs_alpha_sky == 0`,
+    // `local_sky == 0`) cannot masquerade as open outdoor sky.
+    float gt = title_light();
+    float gl = sky_lit_of(gt);
+    float sky_here = max(gl, max(gs_alpha_sky, saturate(local_sky * 3.0)));
+    float raw_place = local_w > 0.0 ? local_sum / local_w : gt;
+    float place_title = lerp(gt, raw_place, sky_here);
     // Out of doors (open sky seen in the frame), any froxel column that sees
     // sky behind trees/foliage is open air, not a dark indoor room: do not let
     // shadowed tree silhouettes drag `place_title` down and clamp sky froxels
-    // into 32x16 rectangular blocks.
+    // into 32x16 rectangular blocks. (Closed rooms have `gs_alpha_sky == 0`,
+    // so the gate above still holds there.)
     if (local_sky > 0.0 && gs_alpha_sky > 0.0) {
-        place_title = max(place_title, title_light() * saturate(local_sky * 2.0) * gs_alpha_sky);
+        place_title = max(place_title, gt * saturate(local_sky * 2.0) * gs_alpha_sky);
     }
     float lit = sky_lit_of(place_title);
     float view_open = max(lit * gs_alpha_sky, lit * outdoors_of(place_title));
     if (view_open >= 1.0) return;
 
-    // Near the camera (inside the room) follow the slow room mean; further
-    // along the ray blend toward the surface seen in that direction and allow
-    // window light where sky cells sit in that direction.
+    // Near the camera (inside the room) follow the slow room mean; indoors,
+    // clamp bright doorway/window spill in `seen_there` so glass cases standing
+    // near an open door or window do not fill with sky-bright froxels.
     float far = (float(at.z) + 0.5) / float(d);
-    float3 est = lerp(cells[CELLS].rgb, seen_there, far);
+    float3 room_mean = cells[CELLS].rgb;
+    float3 bounded_seen = lerp(min(seen_there, room_mean * 2.5 + 1e-4), seen_there, lit);
+    float3 est = lerp(room_mean, bounded_seen, far * lerp(0.5, 1.0, lit));
     float est_luma = dot(est, LUMA);
     float cap = most * max(est_luma, place_title);
-    float sky_open = local_sky * max(far, gs_alpha_sky);
+    // Far sky counts less indoors (`lit == 0`), fully outdoors; sky seen
+    // around foliage (`gs_alpha_sky`) still opens the column out of doors.
+    float far_open = lerp(far * far * 0.2, far, lit);
+    float sky_open = local_sky * max(far_open, gs_alpha_sky);
     float open = max(view_open, sky_open);
-    float top = lerp(cap, max(has, cap), open);
+    float top = sky_top(cap, has, open, lit);
     if (has > top) {
         float scale = top / max(has, 1e-6);
         float3 clamped = c * scale;
@@ -1353,7 +1486,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
             for (int i = 0; i < N; i++) {
                 float a = i * 2.399963 + noise * 6.2831853;
                 float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-                float3 v = seen(p + int2(round(o)), size) - c;
+                int2 sp = p + int2(round(o));
+                if (sp.x < 0 || sp.y < 0 || sp.x >= int(width) || sp.y >= int(height)) continue;
+                float3 v = seen(sp, size) - c;
                 float vv = dot(v, v);
                 float over = dot(v, n) - 0.004 * c.z - 0.005;
                 sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
@@ -1382,23 +1517,28 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found_u = lerp(found_u, cells[CELLS].rgb, 0.2) * level;
 
     float3 was = unpack(light[p]);
-    bool is_bad = garbage(was);
-    if (is_bad) was = 0.0;
+    // Filter corrupted/uninitialized probes (magenta or 0xffffffff white) on AMD.
+    bool is_bad = corrupt_rgb(was);
+    if (is_bad) was = float3(0.0, 0.0, 0.0);
     float left = dot(was, LUMA);
-    float has = left;
+    float has = energy(was);
     float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
     float typical = title_light() * ramp;
-    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, has / typical) : 1.0;
+    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, left / typical) : 1.0;
     float est_u = max(dot(found_u, LUMA), 1e-6);
-    float most_r = lerp(1.0, most, ramp);
+    float gl = sky_lit();
+    // Indoors (`sky_lit() == 0`), tighter spike bound kills isolated bright
+    // probe speckles on dark walls while preserving outdoor sun/sky contrast.
+    float room_most = lerp(min(most, 1.5), most, gl);
+    float most_r = lerp(1.0, room_most, ramp);
     bool is_probe = probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0;
 
-    // Since 0 <= open <= 1, `estimate <= est_u`: when `typical >= est_u`,
-    // `hole == 0`, and `typical * most >= est_u * most_r`, crease AO cannot
-    // change `lack`, `top`, or `written` (outdoors: skips 12-tap SSAO).
+    // `top` uses smooth `est_u` (without noisy 12-tap SSAO `open`) so clamping
+    // backlit doors or walls never stamps undenoised per-pixel AO stipple;
+    // when `typical >= est_u` and `hole == 0`, `lift == 0` so SSAO is skipped.
     float open = 1.0;
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0
-        && (is_probe || typical < est_u || hole > 0.0 || typical * most < est_u * most_r))
+        && (is_probe || typical < est_u || hole > 0.0))
     {
         float ao_sum = 0.0;
         const int N = 12;
@@ -1406,7 +1546,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+            int2 sp = p + int2(round(o));
+            if (sp.x < 0 || sp.y < 0 || sp.x >= int(width) || sp.y >= int(height)) continue;
+            float3 v = seen(sp, size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             ao_sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
@@ -1415,7 +1557,20 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 found = found_u * open;
     float estimate = max(dot(found, LUMA), 1e-6);
-    float top = max(estimate * most_r, typical * most);
+    float top = max(est_u * most_r, typical * room_most);
+    // Reject isolated 1x1..2x2 probe firefly speckles indoors even near lamps.
+    if (gl < 0.5 && has > 1.0) {
+        int2 lim = int2(int(width) - 1, int(height) - 1);
+        float nb2 = second_of_4(
+            clean_energy(light[clamp(p + int2(-3, 0), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2( 3, 0), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2(0, -3), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2(0,  3), int2(0, 0), lim)])
+        );
+        if (has > nb2 * 5.0 + 0.5) {
+            top = min(top, max(nb2 * 1.5 + 0.05, est_u * most_r));
+        }
+    }
     float lack = saturate(1.0 - typical / estimate);
     float lift = max(lack, hole);
     bool clamped = has > top;
@@ -1555,7 +1710,7 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
                 float4 c = gs_spos[k];
                 float3 d = c.xyz - p;
                 float dd = dot(d, d);
-                float w = c.w * rcp(dd + r2);
+                float w = (c.w * rcp(dd + r2)) * (c.z > 900.0 ? 0.15 : 1.0);
                 float3 dir = d * rsqrt(dd + 0.25 * r2);
                 whole += w;
                 toward += w * dir;
@@ -1747,16 +1902,54 @@ void mirror(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (at.x >= width || at.y >= height) return;
     float2 size = float2(width, height);
     int2 p = int2(at.xy);
-    float3 c = seen(p, size);
-    // The sky itself (checked before loading 4 neighbor depths in `normal_at`).
-    if (c.z > 900.0) return;
+    // Sanitize NaN/Inf/magenta/>1000 garbage before any sky-open early return so
+    // corrupted RDNA4 reflection texels (`1472..65408`) never leak onto screen.
+    float3 was = unpack(light[p]);
+    bool is_bad = corrupt_rgb(was);
+    if (is_bad) was = float3(0.0, 0.0, 0.0);
 
+    float3 c = seen(p, size);
+    // For opaque surfaces `c.z > 900` is the sky itself (checked before loading
+    // 4 neighbor depths); for transparent surfaces (`jump > 0`: glass/water
+    // reading opaque depth) it is a window or doorway behind the pane, which
+    // still needs indoor sky-probe clamping.
+    if (c.z > 900.0) {
+        if (jump <= 0.0) {
+            if (is_bad) light[p] = 0u;
+            return;
+        }
+        if (is_bad) { light[p] = 0u; return; }
+        float3 was_bg = was;
+        float has_bg = energy(was_bg);
+        if (has_bg <= 0.0) return;
+        float pt_bg = title_light();
+        float lit_bg = sky_lit_of(pt_bg);
+        float open_bg = 0.0;
+        if (constant >= 0.0) open_bg = max(open_bg, lit_bg * gs_msky_open);
+        if (constant > -1.5) open_bg = max(open_bg, lit_bg * outdoors_of(pt_bg));
+        float3 room_bg = cells[CELLS].rgb * level;
+        float cap_bg = most * max(dot(room_bg, LUMA), pt_bg);
+        float top_bg = sky_top(cap_bg, has_bg, open_bg, lit_bg);
+        if (has_bg > top_bg) {
+            float scale_bg = top_bg / max(has_bg, 1e-6);
+            was_bg *= scale_bg;
+            float fl_bg = dot(room_bg, LUMA);
+            if (fl_bg > 1e-5) {
+                float3 tint_bg = room_bg * (top_bg / fl_bg);
+                was_bg = lerp(was_bg, tint_bg, smoothstep(0.45, 0.1, scale_bg));
+            }
+            light[p] = pack(was_bg);
+        }
+        return;
+    }
     uint q[4];
     float w[4];
     around(p, size, c.z, noise_at(p), q, w);
-    float local_sum = 0, local_w = 0;
-    if (probe != 0u) {
-        for (int k = 0; k < 4; k++) {
+    float local_sum = 0, local_w = 0, local_sky = 0, w_tot = 0;
+    for (int k = 0; k < 4; k++) {
+        local_sky += w[k] * saturate(sky[q[k]].w);
+        w_tot += w[k];
+        if (probe != 0u) {
             float4 lt = sky[LOCAL_AT + q[k]];
             if (lt.y > 0.0) {
                 local_sum += w[k] * lt.x;
@@ -1764,13 +1957,24 @@ void mirror(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
     }
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    local_sky /= max(w_tot, 1e-6);
+    float gt = title_light();
+    float gl = sky_lit_of(gt);
+    // Gate `LOCAL_AT` by actual sky presence (`sky_here`) so an indoor lamp or
+    // leaked sun sliver in a dark room cannot open `view_open = 1` or blow `cap`
+    // up to daytime sky levels.
+    float sky_here = max(gl, max(gs_msky_open, saturate(local_sky * 3.0)));
+    float raw_place = local_w > 0.0 ? local_sum / local_w : gt;
+    float place_title = lerp(gt, raw_place, sky_here);
     float lit = sky_lit_of(place_title);
     float view_open = 0.0;
     if (constant >= 0.0) view_open = max(view_open, lit * gs_msky_open);
     if (constant > -1.5) view_open = max(view_open, lit * outdoors_of(place_title));
-    // Local-gate outdoor fast path: skip neighbor depths, SH, unpack, and write.
-    if (view_open >= 1.0 && air <= 0.0) return;
+    // Local-gate outdoor fast path: skip neighbor depths, SH, and tint math.
+    if (view_open >= 1.0 && air <= 0.0) {
+        if (is_bad) light[p] = 0u;
+        return;
+    }
 
     float3 l = seen(p + int2(-1, 0), size), r_nb = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d_nb = seen(p + int2(0, 1), size);
@@ -1793,26 +1997,48 @@ void mirror(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 1.5 * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all) * level;
-    // Where the sky is seen that way: by the points around for directions
-    // into the picture, by the view's bands of height for those back
-    // towards the eye (which the screen does not show).
-    float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum);
+    // Where the sky is seen that way: by the points around (gated indoors by
+    // projective depth occlusion) for directions into the picture, and by the
+    // view's bands of height (only outdoors: indoors behind the camera is a
+    // wall, not the sky) for those back towards the eye.
+    float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum)
+        * lerp(ray_sky_gate(c, r, size), 1.0, lit);
     float4 lowest = gs_mbands[0];
     float b = saturate((r.y - lowest.z) / max(lowest.w - lowest.z, 1e-4)) * BANDS - 0.5;
     uint b0 = uint(clamp(floor(b), 0.0, BANDS - 1.0)), b1 = min(b0 + 1, BANDS - 1);
     float s0 = gs_mbands[b0].x, s1 = gs_mbands[b1].x;
     s0 = s0 < 0.0 ? max(s1, 0.0) : s0;
     s1 = s1 < 0.0 ? s0 : s1;
-    float far_open = lerp(s0, s1, saturate(b - float(b0)));
+    float far_open = lit * lerp(s0, s1, saturate(b - float(b0)));
     float open = max(lerp(far_open, near_open, saturate(r.z * 2.0)), view_open);
-    if (open >= 1.0 && air <= 0.0) return;
+    if (open >= 1.0 && air <= 0.0) {
+        if (is_bad) light[p] = 0u;
+        return;
+    }
 
-    float3 was = unpack(light[p]);
     float has = energy(was);
-    // No less than `most` times this place's title light either.
-    float cap = most * max(dot(found, LUMA), place_title);
-    float top = lerp(cap, max(has, cap), open);
-    bool modified = false;
+    float found_l = dot(found, LUMA);
+    float bounded_place = lerp(
+        min(raw_place, max(found_l * 2.5, dot(cells[CELLS].rgb, LUMA) * 4.0 + 0.02)),
+        raw_place,
+        sky_here
+    );
+    float cap = most * max(found_l, bounded_place);
+    float top = sky_top(cap, has, open, lit);
+    // Reject isolated 1x1..2x2 reflection firefly dots / grazing sparks indoors.
+    if (lit < 0.5 && has > 1.0) {
+        int2 lim = int2(int(width) - 1, int(height) - 1);
+        float nb2 = second_of_4(
+            clean_energy(light[clamp(p + int2(-3, 0), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2( 3, 0), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2(0, -3), int2(0, 0), lim)]),
+            clean_energy(light[clamp(p + int2(0,  3), int2(0, 0), lim)])
+        );
+        if (has > nb2 * 5.0 + 0.5) {
+            top = min(top, max(nb2 * 1.5 + 0.05, found_l * most));
+        }
+    }
+    bool modified = is_bad;
     if (has > top) {
         float scale = top / max(has, 1e-6);
         was *= scale;
@@ -1908,6 +2134,10 @@ bool garbage(float3 c) {
 #endif
 }
 
+bool corrupt_rgb(float3 c) {
+    return !ok3(c) || max(c.r, max(c.g, c.b)) > 1000.0 || garbage(c);
+}
+
 float title_light() { return asfloat(stats.Load(TITLE_AT)); }
 
 float outdoors_of(float t) {
@@ -1917,8 +2147,20 @@ float outdoors_of(float t) {
 
 float sky_lit_of(float t) {
     float4 sky_probe = asfloat(stats.Load4(PROBE_AT));
-    if (sky_probe.w <= 0.0) return 1.0;
+    if (sky_probe.w <= 0.0) {
+        float fallback_sky = max(energy(cells[CELLS].rgb) * 8.0, 4.0);
+        return smoothstep(LIT_FROM, LIT_TO, t / fallback_sky);
+    }
     return smoothstep(LIT_FROM, LIT_TO, t / max(energy(sky_probe.rgb), 1e-6));
+}
+
+float sky_top(float cap, float has, float open, float lit) {
+    float hi = max(has, cap);
+    float lo = max(cap, 1e-4);
+    float t = saturate(open);
+    float s = saturate(lit);
+    float log_top = lo * exp2(log2(max(hi / lo, 1.0)) * lerp(t * t, t, s));
+    return lerp(log_top, lerp(cap, hi, t), s);
 }
 
 float noise_at(int2 p) {
@@ -1936,6 +2178,10 @@ uint pack(float3 c) {
     if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+float clean_energy(uint v) {
+    float3 c = unpack(v);
+    return corrupt_rgb(c) ? 0.0 : energy(c);
 }
 
 struct CamFrame {
@@ -2025,8 +2271,9 @@ float cached_z_at(int2 p) {
 }
 
 float3 cached_pos_vs(CamFrame cf, int2 p) {
-    float z = cached_z_at(p);
-    float2 ndc = (float2(p) + 0.5) / float2(CACHED_W, CACHED_H) * 2.0 - 1.0;
+    int2 cp = clamp(p, int2(0, 0), int2(CACHED_W - 1, CACHED_H - 1));
+    float z = cached_z_at(cp);
+    float2 ndc = (float2(cp) + 0.5) / float2(CACHED_W, CACHED_H) * 2.0 - 1.0;
     return float3(ndc.x * cf.tan_x * z, -ndc.y * cf.tan_y * z, z);
 }
 
@@ -2047,9 +2294,10 @@ float3 cached_normal_ws(CamFrame cf, int2 p) {
 Texture2D<float> depth : register(t0);
 
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    int2 cp = clamp(p, int2(0, 0), int2(size) - 1);
+    float d = depth.Load(int3(cp, 0));
     float z = min(near / max(d, 1e-7), 1000.0);
-    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    float2 ndc = (float2(cp) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 
@@ -2076,6 +2324,34 @@ void around(int2 p, float2 size, float z, float noise, out uint q[4], out float 
         q[k] = uint(at.y * PX + at.x);
     }
 }
+
+float ray_sky_gate(float3 c, float3 r, float2 size) {
+    float3 far_pt = c + r * 500.0;
+    if (far_pt.z <= max(near, 0.05)) return 0.0;
+    float aspect = size.x / max(size.y, 1.0);
+    float2 uv = float2(far_pt.x / (far_pt.z * tan_y * aspect), -far_pt.y / (far_pt.z * tan_y)) * 0.5 + 0.5;
+    float2 edge = max(abs(uv - 0.5) - 0.5, 0.0);
+    float in_view = 1.0 - smoothstep(0.0, 0.12, length(edge));
+    if (in_view <= 0.0) return 0.0;
+    int2 sp = int2(uv * size);
+    int step_px = max(int(size.y * 0.008), 2);
+    float s0 = seen(sp, size).z > 900.0 ? 1.0 : 0.0;
+    float s1 = seen(sp + int2(step_px, 0), size).z > 900.0 ? 1.0 : 0.0;
+    float s2 = seen(sp - int2(step_px, 0), size).z > 900.0 ? 1.0 : 0.0;
+    float s3 = seen(sp + int2(0, step_px), size).z > 900.0 ? 1.0 : 0.0;
+    float s4 = seen(sp - int2(0, step_px), size).z > 900.0 ? 1.0 : 0.0;
+    float hit_sky = (s0 * 2.0 + s1 + s2 + s3 + s4) * (1.0 / 6.0);
+    if (hit_sky <= 0.0) return 0.0;
+    float3 mid_pt = c + r * min(c.z * 0.75 + 0.5, 6.0);
+    if (mid_pt.z > max(near, 0.05)) {
+        float2 mid_uv = float2(mid_pt.x / (mid_pt.z * tan_y * aspect), -mid_pt.y / (mid_pt.z * tan_y)) * 0.5 + 0.5;
+        if (mid_uv.x >= 0.0 && mid_uv.x <= 1.0 && mid_uv.y >= 0.0 && mid_uv.y <= 1.0) {
+            float mid_z = seen(int2(mid_uv * size), size).z;
+            if (mid_z < mid_pt.z - 0.25 && mid_z < 900.0) hit_sky *= 0.15;
+        }
+    }
+    return hit_sky * in_view;
+}
 #endif
 
 #ifdef TALLY_RAW
@@ -2095,17 +2371,21 @@ uint octave(float l) {
 void tally_raw(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi < BINS) gs_rbins[gi] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    if (at.x < PX && at.y < PY) {
+    uint rw, rh;
+    raw_light.GetDimensions(rw, rh);
+    if (at.x < PX && at.y < PY && rw > 0u && rh > 0u) {
         float2 size = float2(width, height);
-        float2 cell = size / float2(PX, PY);
+        float2 rsize = float2(rw, rh);
         float lsum = 0.0, lmax = 0.0, zsum = 0.0;
         uint valid = 0u;
         for (uint k = 0u; k < 4u; k++) {
-            int2 p = int2((float2(at.xy) + float2(k & 1u, k >> 1u) * 0.5 + 0.25) * cell);
+            float2 uv = (float2(at.xy) + float2(k & 1u, k >> 1u) * 0.5 + 0.25) / float2(PX, PY);
+            int2 p = int2(uv * size);
+            int2 rp = int2(uv * rsize);
             float z = seen(p, size).z;
             if (z > 900.0) continue;
-            float3 c = max(raw_light.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0)), 0.0);
-            if (!ok3(c) || garbage(c)) continue;
+            float3 c = max(raw_light.Load(int3(clamp(rp, int2(0, 0), int2(rsize) - 1), 0)), 0.0);
+            if (corrupt_rgb(c)) continue;
             float l = dot(c, LUMA);
             lsum += l;
             lmax = max(lmax, l);
@@ -2163,19 +2443,58 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (probe == 0u && air <= 0.0 && gs_rglobal_open >= 1.0) return;
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
+    float3 raw_was = ray_out[p];
+    bool bad = corrupt_rgb(raw_was) || any(raw_was < 0.0);
+    float3 was = bad ? float3(0.0, 0.0, 0.0) : raw_was;
     uint packed = ray_meta.Load(int3(p, 0));
     // (packed >> 30) == 1 marks an SSR hit; only missed rays are bounded.
-    if ((packed >> 30) == 1u) return;
+    if ((packed >> 30) == 1u) {
+        if (bad) ray_out[p] = float3(0.0, 0.0, 0.0);
+        return;
+    }
     float2 size = float2(width, height);
     float3 c = seen(p, size);
-    if (c.z > 900.0) return;
+    if (c.z > 900.0) {
+        if (bad) { ray_out[p] = float3(0.0, 0.0, 0.0); return; }
+        float3 was_bg = was;
+        float has_bg = energy(was_bg);
+        if (has_bg <= 0.0) return;
+        float clear_bg = 0, counted_bg = 0;
+        for (uint kb = 0; kb < BANDS; kb++) {
+            float4 bd_bg = sky[PX * PY + kb];
+            clear_bg += max(bd_bg.x, 0.0) * bd_bg.y;
+            counted_bg += bd_bg.y;
+        }
+        float pt_bg = title_light();
+        float lit_bg = sky_lit_of(pt_bg);
+        float open_bg = max(
+            lit_bg * smoothstep(0.03, 0.15, clear_bg / max(counted_bg, 1.0)),
+            lit_bg * outdoors_of(pt_bg)
+        );
+        float3 room_bg = cells[CELLS].rgb * level;
+        float cap_bg = most * max(dot(room_bg, LUMA), pt_bg);
+        float top_bg = sky_top(cap_bg, has_bg, open_bg, lit_bg);
+        if (has_bg > top_bg) {
+            float scale_bg = top_bg / max(has_bg, 1e-6);
+            was_bg *= scale_bg;
+            float fl_bg = dot(room_bg, LUMA);
+            if (fl_bg > 1e-5) {
+                float3 tint_bg = room_bg * (top_bg / fl_bg);
+                was_bg = lerp(was_bg, tint_bg, smoothstep(0.45, 0.1, scale_bg));
+            }
+            ray_out[p] = was_bg;
+        }
+        return;
+    }
 
     uint q[4];
     float w[4];
     around(p, size, c.z, noise_at(p), q, w);
-    float local_sum = 0, local_w = 0;
-    if (probe != 0u) {
-        for (int k = 0; k < 4; k++) {
+    float local_sum = 0, local_w = 0, local_sky = 0, w_tot = 0;
+    for (int k = 0; k < 4; k++) {
+        local_sky += w[k] * saturate(sky[q[k]].w);
+        w_tot += w[k];
+        if (probe != 0u) {
             float4 lt = sky[LOCAL_AT + q[k]];
             if (lt.y > 0.0) {
                 local_sum += w[k] * lt.x;
@@ -2183,10 +2502,18 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
     }
-    float place_title = local_w > 0.0 ? local_sum / local_w : title_light();
+    local_sky /= max(w_tot, 1e-6);
+    float gt = title_light();
+    float gl = sky_lit_of(gt);
+    float sky_here = max(gl, max(gs_rsky_open, saturate(local_sky * 3.0)));
+    float raw_place = local_w > 0.0 ? local_sum / local_w : gt;
+    float place_title = lerp(gt, raw_place, sky_here);
     float lit = sky_lit_of(place_title);
     float view_open = max(lit * gs_rsky_open, lit * outdoors_of(place_title));
-    if (view_open >= 1.0 && air <= 0.0) return;
+    if (view_open >= 1.0 && air <= 0.0) {
+        if (bad) ray_out[p] = float3(0.0, 0.0, 0.0);
+        return;
+    }
 
     // Unpack CS_RayMiss's exact 12+12-bit octahedral world ray direction.
     float ox = float(packed & 0xfffu) * (2.0 / 4095.0) - 1.0;
@@ -2216,23 +2543,30 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float3 found = all + 1.5 * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all) * level;
 
-    float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum);
+    float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum)
+        * lerp(ray_sky_gate(c, r, size), 1.0, lit);
     float4 lowest = gs_rbands[0];
     float b = saturate((r.y - lowest.z) / max(lowest.w - lowest.z, 1e-4)) * BANDS - 0.5;
     uint b0 = uint(clamp(floor(b), 0.0, BANDS - 1.0)), b1 = min(b0 + 1, BANDS - 1);
     float s0 = gs_rbands[b0].x, s1 = gs_rbands[b1].x;
     s0 = s0 < 0.0 ? max(s1, 0.0) : s0;
     s1 = s1 < 0.0 ? s0 : s1;
-    float far_open = lerp(s0, s1, saturate(b - float(b0)));
+    float far_open = lit * lerp(s0, s1, saturate(b - float(b0)));
     float open = max(lerp(far_open, near_open, saturate(r.z * 2.0)), view_open);
-    if (open >= 1.0 && air <= 0.0) return;
+    if (open >= 1.0 && air <= 0.0) {
+        if (bad) ray_out[p] = float3(0.0, 0.0, 0.0);
+        return;
+    }
 
-    float3 raw_was = ray_out[p];
-    bool bad = !ok3(raw_was) || any(raw_was < 0.0);
-    float3 was = bad ? float3(0, 0, 0) : raw_was;
     float has = energy(was);
-    float cap = most * max(dot(found, LUMA), place_title);
-    float top = lerp(cap, max(has, cap), open);
+    float found_l = dot(found, LUMA);
+    float bounded_place = lerp(
+        min(raw_place, max(found_l * 2.5, dot(cells[CELLS].rgb, LUMA) * 4.0 + 0.02)),
+        raw_place,
+        sky_here
+    );
+    float cap = most * max(found_l, bounded_place);
+    float top = sky_top(cap, has, open, lit);
     bool modified = bad;
     if (has > top) {
         float scale = top / max(has, 1e-6);
@@ -2275,7 +2609,9 @@ float3 secondary_shade(int2 p, float3 was) {
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+            int2 sp = p + int2(round(o));
+            if (sp.x < 0 || sp.y < 0 || sp.x >= int(width) || sp.y >= int(height)) continue;
+            float3 v = seen(sp, size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
@@ -2977,6 +3313,15 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
     pass().map(|p| (p.stats.clone(), p.cells.clone()))
 }
 
+/// Internal `stats`, `cells`, and `skies` buffers for `indoor_diag` readback.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn diag_buffers() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, &'static ID3D12Resource)> {
+    if !on() {
+        return None;
+    }
+    pass().map(|p| (&p.stats, &p.cells, &p.skies))
+}
+
 fn uav_barrier(list: &crate::host::rec::Rec) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
@@ -3095,6 +3440,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Role::Particle => particle_depth && DEPTH_CACHED.load(Ordering::Relaxed) && views.aux0.is_some(),
     };
     if !wanted {
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "not_wanted_or_not_ready");
         return false;
     }
     let kept = KEPT.load(Ordering::Relaxed);
@@ -3104,12 +3451,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     ) && constant == 0.0
         && !kept
     {
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "radiance_not_kept_yet");
         return false;
     }
     if matches!(role, Role::Resolve { .. }) && constant == 0.0 && !kept && !need_depth_cache {
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "resolve_waiting_for_kept");
         return false;
     }
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "air_off_or_constant");
         return false;
     }
     if role.is_reflect() && views.size != GATHERED_SIZE.lock().map_or([0; 2], |s| *s) {
@@ -3117,6 +3470,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         ONCE.call_once(|| {
             tracing::warn!(size = ?views.size, "no stand-in for the reflections: another size than the diffuse light's");
         });
+        #[cfg(feature = "diagnostics")]
+        crate::indoor_diag::note_ambient_skip(role, "reflect_size_mismatch");
         return false;
     }
     let camera = if crate::live::AMBIENT_CAMERA.get() {
@@ -3214,7 +3569,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         REFLECT_LEAST.get().max(0.0),
                         views.size,
                         camera,
-                        1.0,
+                        reflect_outdoors(),
                         REFLECT_SKYLIT.get(),
                         local_gate,
                     );
@@ -3222,9 +3577,31 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     words[..15].copy_from_slice(&base);
                     // Wait for both `CS_RayMiss` (`u0`) and `sample_probe` (`stats`).
                     uav_barrier(l);
+                    #[cfg(feature = "diagnostics")]
+                    let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                        list,
+                        role,
+                        views,
+                        camera,
+                        &pass.stats,
+                        &pass.cells,
+                        &pass.skies,
+                        || {},
+                    );
                     bind_ext(&words, views.depth, meta, view_buf, views.image);
                     dispatch(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                     uav_barrier(l);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(tok) = diag_tok {
+                        crate::indoor_diag::end_ambient_sample(
+                            tok,
+                            list,
+                            views,
+                            &pass.stats,
+                            &pass.cells,
+                            &pass.skies,
+                        );
+                    }
                 } else if views.probe.is_some() {
                     uav_barriers(l, &[&pass.stats]);
                 }
@@ -3239,6 +3616,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 words[6] = views.size[0];
                 words[7] = views.size[1];
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                    list,
+                    role,
+                    views,
+                    camera,
+                    &pass.stats,
+                    &pass.cells,
+                    &pass.skies,
+                    || {},
+                );
                 bind_ext(&words, views.depth, views.depth, views.depth, views.image);
                 let pso = match views.format {
                     42 => &pass.secondary_u32,
@@ -3247,6 +3635,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 };
                 dispatch(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                if let Some(tok) = diag_tok {
+                    crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                }
                 return true;
             }
             Role::Lights => {
@@ -3287,16 +3679,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 ReflectTarget::Glass => glass,
                 ReflectTarget::Water => water,
             };
-            reflect_words_gated(
+            let mut words = reflect_words_gated(
                 share,
                 REFLECT_MOST.get().max(0.0),
                 REFLECT_LEAST.get().max(0.0),
                 views.size,
                 camera,
-                1.0,
+                reflect_outdoors(),
                 reflect_skylit,
                 local_gate,
-            )
+            );
+            // Non-opaque targets (glass/water) read opaque depth, so `c.z > 900`
+            // is a window/doorway behind the pane rather than the sky itself.
+            if k.target != ReflectTarget::Opaque {
+                words[12] = 1.0f32.to_bits();
+            }
+            words
         } else {
             let [strength, radius] = shade();
             let floats = [level, constant, strength, radius, camera[0], camera[1]];
@@ -3345,12 +3743,38 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => {
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                    list,
+                    role,
+                    views,
+                    camera,
+                    &pass.stats,
+                    &pass.cells,
+                    &pass.skies,
+                    || {},
+                );
                 bind_main();
                 dispatch(&pass.air, w, h, views.slices.div_ceil(2));
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                if let Some(tok) = diag_tok {
+                    crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                }
             }
             Role::Alpha => {
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                    list,
+                    role,
+                    views,
+                    camera,
+                    &pass.stats,
+                    &pass.cells,
+                    &pass.skies,
+                    || {},
+                );
                 bind_main();
                 dispatch(
                     &pass.alpha,
@@ -3359,6 +3783,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     views.slices.div_ceil(2),
                 );
                 uav_barrier(l);
+                #[cfg(feature = "diagnostics")]
+                if let Some(tok) = diag_tok {
+                    crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                }
             }
             Role::Resolve { .. } => {
                 let do_estimate = (lit || any_extra) && constant == 0.0 && kept;
@@ -3383,6 +3811,25 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 let mut u0_synced = false;
                 if do_estimate && !use_raw_tally {
                     uav_barrier(l);
+                    u0_synced = true;
+                }
+                #[cfg(feature = "diagnostics")]
+                let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                    list,
+                    role,
+                    views,
+                    camera,
+                    &pass.stats,
+                    &pass.cells,
+                    &pass.skies,
+                    || {
+                        if !u0_synced {
+                            uav_barrier(l);
+                        }
+                    },
+                );
+                #[cfg(feature = "diagnostics")]
+                if diag_tok.is_some() {
                     u0_synced = true;
                 }
                 bind_main();
@@ -3455,6 +3902,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     dispatch(&pass.raise, w, h, 1);
                     uav_barrier(l);
                 }
+                #[cfg(feature = "diagnostics")]
+                if let Some(tok) = diag_tok {
+                    if !do_raise && !u0_synced {
+                        uav_barrier(l);
+                    }
+                    crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                }
             }
             Role::Reflect(k) => {
                 if k.target == ReflectTarget::Opaque {
@@ -3470,8 +3924,34 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     SKY_READY.store(true, Ordering::Relaxed);
                     if reflect > 0.0 {
                         uav_barrier(l);
+                        #[cfg(feature = "diagnostics")]
+                        let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                            list,
+                            role,
+                            views,
+                            camera,
+                            &pass.stats,
+                            &pass.cells,
+                            &pass.skies,
+                            || {},
+                        );
+                        #[cfg(feature = "diagnostics")]
+                        if diag_tok.is_some() {
+                            bind_main();
+                        }
                         dispatch(&pass.mirror, w, h, 1);
                         uav_barrier(l);
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(tok) = diag_tok {
+                            crate::indoor_diag::end_ambient_sample(
+                                tok,
+                                list,
+                                views,
+                                &pass.stats,
+                                &pass.cells,
+                                &pass.skies,
+                            );
+                        }
                     } else if reflect_skylit {
                         uav_barriers(l, &[&pass.skies, &pass.stats]);
                     } else {
@@ -3479,9 +3959,24 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     }
                 } else {
                     uav_barrier(l);
+                    #[cfg(feature = "diagnostics")]
+                    let diag_tok = crate::indoor_diag::begin_ambient_sample(
+                        list,
+                        role,
+                        views,
+                        camera,
+                        &pass.stats,
+                        &pass.cells,
+                        &pass.skies,
+                        || {},
+                    );
                     bind_main();
                     dispatch(&pass.mirror, w, h, 1);
                     uav_barrier(l);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(tok) = diag_tok {
+                        crate::indoor_diag::end_ambient_sample(tok, list, views, &pass.stats, &pass.cells, &pass.skies);
+                    }
                 }
             }
         }
@@ -3562,6 +4057,10 @@ mod tests {
             Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_PLAIN, depth: REFLECT_DEPTH }))
         );
         assert_eq!(
+            role(b"CS_TemporalResolve2_Alpha_77aa11cc"),
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED, depth: REFLECT_DEPTH }))
+        );
+        assert_eq!(
             role(b"CS_TemporalResolve1_Alpha_34992f2b"),
             Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
         );
@@ -3577,7 +4076,14 @@ mod tests {
             role(b"CS_TemporalResolveWater_441c0b39"),
             Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED_WATER_PLAIN, depth: WATER_DEPTH }))
         );
-        assert_eq!(role(b"CS_TemporalResolveAlpha_0687"), None);
+        assert_eq!(
+            role(b"CS_TemporalResolveAlpha_0687"),
+            Some(Role::Reflect(ReflectKind {
+                target: ReflectTarget::Glass,
+                slots: REFLECTED_ALPHA_PLAIN,
+                depth: REFLECT_DEPTH,
+            }))
+        );
     }
 
     #[test]
@@ -3755,6 +4261,35 @@ mod tests {
         assert_eq!(alpha_parse(Some("on")), ALPHA_DEFAULT);
         assert_eq!(alpha_parse(Some("1.5")), 1.5);
         assert_eq!(alpha_parse(Some("-1")), 0.0);
+    }
+
+    #[test]
+    fn air_settings_and_sky_top_curve() {
+        assert_eq!(air_parse(None), AIR_DEFAULT);
+        assert_eq!(air_parse(Some("")), AIR_DEFAULT);
+        assert_eq!(air_parse(Some("on")), AIR_DEFAULT);
+        assert_eq!(air_parse(Some("0")), 0.0);
+        assert_eq!(air_parse(Some("off")), 0.0);
+        assert_eq!(air_parse(Some("1.75")), 1.75);
+        assert_eq!(air_parse(Some("-2")), 0.0);
+
+        let sky_top = |cap: f32, has: f32, open: f32, lit: f32| {
+            let hi = has.max(cap);
+            let lo = cap.max(1e-4);
+            let t = open.clamp(0.0, 1.0);
+            let s = lit.clamp(0.0, 1.0);
+            let exp = (t * t) * (1.0 - s) + t * s;
+            let log_top = lo * ((hi / lo).max(1.0).log2() * exp).exp2();
+            let lin_top = cap + (hi - cap) * t;
+            log_top + (lin_top - log_top) * s
+        };
+        // Indoors (lit = 0) with a bright sky probe (50) and 20% doorway visibility:
+        // stays near room cap (~0.066) instead of linear 10.04 blowout.
+        let indoor = sky_top(0.05, 50.0, 0.2, 0.0);
+        assert!(indoor > 0.05 && indoor < 0.1, "indoor top = {indoor}");
+        assert!((sky_top(0.05, 50.0, 0.0, 0.0) - 0.05).abs() < 1e-6);
+        // Outdoors (lit = 1, open = 1): full sky reflection preserved.
+        assert!((sky_top(0.05, 50.0, 1.0, 1.0) - 50.0).abs() < 1e-4);
     }
 
     #[test]
