@@ -41,6 +41,9 @@ mod flash;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod flashrec;
 #[cfg(all(windows, feature = "diagnostics"))]
+// Its ambient sampling was fed by the old ambient.rs, which upstream's
+// rewrite (a094f8b) replaced: those parts are not called now.
+#[allow(dead_code)]
 mod indoor_diag;
 #[cfg(windows)]
 mod bake;

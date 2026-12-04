@@ -1,5 +1,7 @@
 # Performance on a Ryzen 7 7800X3D + RX 9070 XT
 
+> Since the merge of upstream `a094f8b` (a rewrite of the no-RT stand-in), `VICTORY_REFLECT_OUTDOORS` is no longer in the code; the measurements below were taken before it.
+
 These are measurements from one PC, taken on 2026-11-30 with ReVIctory 925ac0a and the
 `VICTORY_REFLECT_OUTDOORS` patch from this branch.
 

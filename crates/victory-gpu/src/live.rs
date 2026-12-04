@@ -137,8 +137,8 @@ pub(crate) static AMBIENT_SHADED: LiveBool = LiveBool::new("VICTORY_AMBIENT_SHAD
 /// The creases' shade: strength and radius in metres (`VICTORY_AMBIENT_SHADE`).
 pub(crate) static AMBIENT_STRENGTH: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SHADE strength", || shade_set()[0]);
 pub(crate) static AMBIENT_RADIUS: LiveF32 = LiveF32::new("VICTORY_AMBIENT_SHADE radius", || shade_set()[1]);
-/// The most the air scatters, as a multiple of the light around (default 2.5;
-/// `0` or `off`: what the title has; `VICTORY_AMBIENT_AIR`).
+/// The most the air scatters indoors, as a multiple of the light around
+/// (`VICTORY_AMBIENT_AIR`, default 2.5 indoors; `0` or `off`: what the title has).
 pub(crate) static AMBIENT_AIR: LiveF32 = LiveF32::new("VICTORY_AMBIENT_AIR", air_at_start);
 
 #[cfg(windows)]
@@ -207,11 +207,6 @@ pub(crate) static PARTICLE_DEPTH: LiveBool = LiveBool::new("VICTORY_PARTICLE_DEP
 });
 pub(crate) static REFLECT_MOST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_MOST", || {
     env_f32("VICTORY_REFLECT_STANDIN_MOST").filter(|v| *v >= 0.0).unwrap_or(2.0)
-});
-/// Opt-in Mandy/Leonida reflection-history guard. Zero leaves history alone;
-/// a positive value bounds it relative to the visible scene's slow mean.
-pub(crate) static REFLECT_HISTORY_MOST: LiveF32 = LiveF32::new("VICTORY_REFLECT_HISTORY_MOST", || {
-    env_f32("VICTORY_REFLECT_HISTORY_MOST").filter(|v| *v >= 0.0).unwrap_or(0.0)
 });
 pub(crate) static REFLECT_LEAST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_LEAST", || {
     env_f32("VICTORY_REFLECT_STANDIN_LEAST").filter(|v| *v >= 0.0).unwrap_or(0.0)
@@ -460,7 +455,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 33] = [
+    static ENTRIES: [Entry; 32] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -585,13 +580,6 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Reflection limit",
             description: "The most a surface reflects, as a multiple of the light from the reflected direction. Lower: duller floors indoors.",
             kind: number(&REFLECT_MOST, 0.0, 10.0, 2, "×"),
-            apply: None,
-        },
-        Entry {
-            group: "Lighting",
-            label: "Reflection history limit",
-            description: "Experimental Mandy/Leonida guard for excessive reflections and white eyes without RT. 0: off. Positive values cap history relative to the scene light; can also dim legitimate reflections.",
-            kind: number(&REFLECT_HISTORY_MOST, 0.0, 4.0, 2, "×"),
             apply: None,
         },
         Entry {

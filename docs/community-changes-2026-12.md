@@ -1,12 +1,13 @@
 # Community changes merged onto v0.2.0 (December 2026)
 
 This page documents **every change** this branch adds on top of
-ReTerryDavis/ReVIctory `main` (`ea330ad`, v0.3.0). It started as a local play build on top of `925ac0a` (the `main`
+ReTerryDavis/ReVIctory `main` (`a094f8b`, v0.3.0 and the commits after it on 2026-12-03). It started as a local play build on top of `925ac0a` (the `main`
 of 2026-11-30). That build was played on a Ryzen 7 9800X3D + RX 9070 XT +
 32 GB PC through 2026-12-01 → 2026-12-03, then merged onto `main` (`631b2ed`)
 for this pull request, and brought up to `ea1c570`
 ([second merge](#second-merge-main-ea1c570)) and to v0.3.0
-([third merge](#third-merge-main-ea330ad-v030)) the same day.
+([third merge](#third-merge-main-ea330ad-v030)) and to `a094f8b`
+([fourth merge](#fourth-merge-main-a094f8b)) the same day.
 
 Every commit keeps its original author. Where a change already has its own
 pull request upstream, that PR is named, so maintainers can take this branch
@@ -33,13 +34,23 @@ whole or pick the pieces apart.
 | `693db04` | gianlukin2001-ops (co-author adriaespii) | upstream PR | [#26](https://github.com/ReTerryDavis/ReVIctory/pull/26) |
 | `7d5bfc2` | staticman256 | upstream PR (added after v0.3.0) | [#24](https://github.com/ReTerryDavis/ReVIctory/pull/24) |
 | `e8931a7` | wagney | upstream PR (added after v0.3.0) | [#28](https://github.com/ReTerryDavis/ReVIctory/pull/28) |
-| `c32a0e7` | oscarrc91 | upstream PR (added after v0.3.0) | [#30](https://github.com/ReTerryDavis/ReVIctory/pull/30) |
+| `c32a0e7` (removed in the fourth merge) | oscarrc91 | upstream PR (added after v0.3.0) | [#30](https://github.com/ReTerryDavis/ReVIctory/pull/30) |
 | `4c4b75d`, `37e89a2`, `7b6df99`, `328daf8`, `b6a4b79`, `1302a9c`, `1383ce9`, `8c81a59` | Giovanni | this PR (measured on the 9800X3D + RX 9070 XT) | this PR |
 | merge commit onto `631b2ed` | Giovanni | this PR (conflict resolution, see below) | this PR |
 
 ## What changes, by area
 
 ### 1. Indoor lighting and reflections (lavand7a, Ecentrix)
+
+> **Since the [fourth merge](#fourth-merge-main-a094f8b) most of this
+> section is gone from the branch.** Upstream's `a094f8b` replaced
+> `ambient.rs` with `ambient/` (a stencil interior mask, G-buffer normals,
+> RayMiss cleanup at the source), and `main` wins where the two clash. The sky
+> leak gates, the log-space sky clamp and `VICTORY_REFLECT_OUTDOORS` lived in
+> the old `ambient.rs` and were not carried over. The placed R9G9B9E5 views
+> (`f8fc7db`) and the telemetry module remain; the telemetry's stand-in
+> sampling is no longer called. The text below describes what the branch had
+> before.
 
 The ambient and reflection stand-ins (`crates/victory-gpu/src/ambient.rs`)
 let the sky into closed rooms. On AMD this showed up as white speckles,
@@ -246,9 +257,7 @@ are unchanged.
 | Switch | Default | Effect |
 |---|---|---|
 | `VICTORY_CULL_FLOOR_MB` | `16` | #24: stores below this many MiB of the title heap dropped in the four batch culling programs (`0`: off) |
-| `VICTORY_REFLECT_HISTORY_MOST` | `0` (off) | #30: limit on packed reflection history brightness (F1 → Lighting) |
-| `VICTORY_REFLECT_OUTDOORS` | `1` | `0`: title light only; `-1`: reflection bound everywhere |
-| `VICTORY_INDOOR_DIAG` | off | Indoor lighting telemetry (diagnosis only, ~20 % cost) |
+| `VICTORY_INDOOR_DIAG` | off | Indoor lighting telemetry (diagnosis only, ~20 % cost; its stand-in sampling went with the old `ambient.rs`) |
 | `VICTORY_FFX_DEFER` | on | Defer FidelityFX context destruction until the GPU is done |
 | `VICTORY_FULLSCREEN` | off | `1`: top-level window full screen |
 | `VICTORY_PLACED_OTHERS` | **on** (was off) | Placed copy refresh waits; `0`/`off` off, `2` as before |
@@ -353,9 +362,29 @@ applied without conflicts.
   `e8931a7`): the packed shader cache's "ready" line moves from info to
   debug, which fixes the `translate_host_wave` test. No change in play.
 - **[#30](https://github.com/ReTerryDavis/ReVIctory/pull/30), reflection
-  history limiter** (oscarrc91, `c32a0e7`): `VICTORY_REFLECT_HISTORY_MOST`
+  history limiter** (oscarrc91, `c32a0e7`; **removed again in the fourth
+  merge**: it extended the old `ambient.rs`, which upstream replaced): `VICTORY_REFLECT_HISTORY_MOST`
   and an F1 → Lighting slider limit overbright packed reflection history
   (white or glowing eyes with RT off). **Off by default** (0).
+
+### Fourth merge: main `a094f8b`
+
+`main` gained three more commits on 2026-12-03 after v0.3.0: staticman256's
+raw-twin descriptor move found on an RX 9070 XT (PR #36, `ac47027`),
+`fwui` UI scaling for outputs below 4K (`36ea0e5`: at 2560x1440 or
+1920x1080 the HUD, menus and map keep their 4K proportions instead of being
+1.5x or 2x too big; on by itself whenever `VICTORY_OUTPUT` is below 4K), and
+a rewrite of the no-RT stand-in (`a094f8b`: `ambient.rs` became
+`ambient/mod.rs`, `hlsl_core.rs`, `hlsl_ext.rs`, with a stencil interior mask,
+G-buffer normals and RayMiss cleanup at the source). Three files conflicted;
+`main` wins:
+
+| File | Resolution |
+|---|---|
+| `crates/victory-gpu/src/ambient.rs` | Deleted, as upstream did. This branch's ~700 lines in it (lavand7a's sky leak gates and log-space clamp, Ecentrix's `VICTORY_REFLECT_OUTDOORS`, #30's history limiter) are not carried into `ambient/`. |
+| `crates/victory-gpu/src/draw.rs` | `State::ambient` is upstream's. Kept from this branch: frame generation's camera (`09bba5a`: `table_camera(.., feed_framegen)` passes the 3D view's camera to FidelityFX), the world texture-stage budget, and the diagnostics hooks. #30's `Role::History` is removed. The telemetry's stand-in buffers are `None` now. |
+| `crates/victory-gpu/src/live.rs`, `overlay/ui.rs` | Upstream's; #30's F1 slider is removed. |
+| `crates/victory-gpu/src/ambient/mod.rs` | One change to upstream's file: `CameraFrame` and `camera_frame_from_view`, test-only there, are crate-visible so frame generation can keep using them. |
 
 ## How it was tested
 
